@@ -290,20 +290,64 @@ export function defaultPvcPattern(): PvcPatternId {
   return "trigeminy";
 }
 
+/**
+ * Monomorphic VT teaching strip: AV dissociation + occasional capture / fusion.
+ * Eight QRS at 0.4 s RR → 150 bpm in a 3.2 s window.
+ */
+export const VT_STRIP_CYCLE_SEC = 3.2;
+
+export type VtBeatKind = "vt" | "fusion" | "capture";
+
+export type VtStripBeat = {
+  /** Centre of the strip's QRS complex (absolute seconds) */
+  qSec: number;
+  kind: VtBeatKind;
+  /** Conducted P that produces capture / fusion (absolute seconds) */
+  pSec?: number;
+};
+
+export const VT_STRIP_BEATS: VtStripBeat[] = [
+  { qSec: 0.12, kind: "vt" },
+  { qSec: 0.52, kind: "vt" },
+  { qSec: 0.92, kind: "vt" },
+  { qSec: 1.32, kind: "vt" },
+  { qSec: 1.72, kind: "capture", pSec: 1.56 },
+  { qSec: 2.12, kind: "vt" },
+  { qSec: 2.52, kind: "fusion", pSec: 2.38 },
+  { qSec: 2.92, kind: "vt" },
+];
+
+/** Dissociated atrial rate (~109/min) — independent of the VT. */
+export const VT_STRIP_P_SEC = [0.08, 0.63, 1.18, 1.56, 2.05, 2.38, 2.85] as const;
+
+export function findingIsMonoVt(finding: FindingId | string | undefined): boolean {
+  return finding === "vt" || finding === "vtMonoLbbb" || finding === "vtMonoRbbb";
+}
+
+/** Kind of the VT-strip beat under the scrub cursor. */
+export function vtBeatKindAt(tCycle: number): VtBeatKind {
+  const t = ((tCycle % 1) + 1) % 1;
+  let best = VT_STRIP_BEATS[0]!;
+  for (const b of VT_STRIP_BEATS) {
+    if (t + 0.015 >= b.qSec / VT_STRIP_CYCLE_SEC) best = b;
+  }
+  return best.kind;
+}
+
 /** Cycle time when myocardial capture starts (spike / PVC / PAC onset). */
 export function ectopyCaptureT0(finding: FindingId): number {
   switch (finding) {
     case "pacedVentricular":
-      return 0.26;
+      return 0.19;
     case "pacedDual":
     case "pacedBiv":
-      return 0.38;
     case "pacedRvSeptal":
     case "pacedRvot":
-      return 0.36;
+      return 0.31;
     case "pacedHis":
+      return 0.335;
     case "pacedLbap":
-      return 0.36;
+      return 0.31;
     case "pvc":
       return 0.245;
     case "pac":
@@ -311,7 +355,7 @@ export function ectopyCaptureT0(finding: FindingId): number {
     case "vt":
     case "vtMonoLbbb":
     case "vtMonoRbbb":
-      return 0.08;
+      return VT_STRIP_BEATS[0]!.qSec / VT_STRIP_CYCLE_SEC;
     default:
       return 0.2;
   }
@@ -337,7 +381,22 @@ export function ectopyBeatT0(
     return best;
   }
   if (finding === "av3") {
-    const beats = [0.5 / 3.33, 2.17 / 3.33];
+    // Strip escapes are centred on 0.50 / 2.17 s; the wide complex starts ~40 ms earlier.
+    const beats = [0.46 / 3.33, 2.13 / 3.33];
+    const t = ((tCycle % 1) + 1) % 1;
+    let best = beats[0]!;
+    for (const b of beats) {
+      if (t + 0.02 >= b) best = b;
+    }
+    return best;
+  }
+  if (findingIsMonoVt(finding)) {
+    // Myocardial focus fires on VT and fusion beats — not on pure capture.
+    // The strip centres each wide complex on qSec; the focus fires at its onset.
+    const onsetLead = finding === "vt" ? 0.07 : 0.03;
+    const beats = VT_STRIP_BEATS.filter((b) => b.kind !== "capture").map(
+      (b) => (b.qSec - onsetLead) / VT_STRIP_CYCLE_SEC,
+    );
     const t = ((tCycle % 1) + 1) % 1;
     let best = beats[0]!;
     for (const b of beats) {
@@ -367,7 +426,8 @@ export function ectopyFieldSpeed(finding: FindingId, cycleSec = 1): number {
     case "vt":
     case "vtMonoLbbb":
     case "vtMonoRbbb":
-      return 0.34;
+      // Absolute myocardial fill speed on the long multi-beat strip
+      return 0.14 / Math.max(0.25, cycleSec);
     default:
       return 0.42;
   }
@@ -385,7 +445,8 @@ export function ectopyWaveDuration(finding: FindingId, cycleSec = 1): number {
     case "vt":
     case "vtMonoLbbb":
     case "vtMonoRbbb":
-      return 0.55;
+      // Cover one wide QRS (~280 ms) on the 3.2 s strip
+      return 0.28 / Math.max(0.25, cycleSec);
     default:
       return 0.45;
   }
@@ -397,6 +458,10 @@ export function ectopyFireDuration(finding: FindingId, cycleSec = 1): number {
     case "pvc":
     case "pac":
       return 0.1 / Math.max(0.25, cycleSec);
+    case "vt":
+    case "vtMonoLbbb":
+    case "vtMonoRbbb":
+      return 0.08 / Math.max(0.25, cycleSec);
     default:
       return 0.14;
   }
@@ -412,6 +477,8 @@ export type CaptureFocus = {
   speed: number;
   waveDur: number;
   fireDur: number;
+  /** Cycle fraction when the marker flashes (pacer spike); defaults to `t0` */
+  fireT0?: number;
   tissue: "atrial" | "ventricular";
   /** Myocardium vs His/LBAP conduction-tissue capture */
   capture?: "myocardium" | "conduction";
@@ -467,8 +534,9 @@ export function pacedCaptureFoci(finding: FindingId): CaptureFocus[] {
     if (spikeT == null) continue;
     const tissue = deviceLeadTissue(lead);
     const capture = deviceLeadCapture(lead);
+    const conductionLatency = lead === "his" ? 0.035 : 0.01;
     const t0 =
-      spikeT + (capture === "conduction" ? 0.055 : tissue === "atrial" ? 0.06 : 0.08);
+      spikeT + (capture === "conduction" ? conductionLatency : tissue === "atrial" ? 0.04 : 0.01);
     const tip = deviceLeadTip(lead);
     // Conduction tips stay near the lead (His/LBAP); septal myocardium stays on the septum;
     // free-wall myocardium projects to the ovoid shell — ventricular tips stay below AV plane.
@@ -498,8 +566,9 @@ export function pacedCaptureFoci(finding: FindingId): CaptureFocus[] {
       pos,
       color: deviceLeadColor(lead),
       t0,
-      // Atrial shell is large — keep wave live long enough to finish (was cutting off mid-atrium)
-      speed: capture === "conduction" ? 0.22 : tissue === "atrial" ? 0.24 : 0.38,
+      fireT0: spikeT,
+      // Ventricular fill finishes with the paced QRS (~170 ms myocardial, ~110 ms conduction capture)
+      speed: capture === "conduction" ? 0.08 : tissue === "atrial" ? 0.09 : 0.12,
       waveDur: capture === "conduction" ? 0.28 : tissue === "atrial" ? 0.48 : 0.42,
       fireDur: 0.1,
       tissue,
@@ -514,6 +583,8 @@ export function pacedCaptureFoci(finding: FindingId): CaptureFocus[] {
 export function myocardialCaptureFoci(
   finding: FindingId,
   ectopySite: EctopySiteId | null,
+  /** Use `ectopySite` even for polymorphic VT / VF, which otherwise scatter several foci. */
+  preferSite = false,
 ): CaptureFocus[] {
   if (finding.startsWith("paced")) return pacedCaptureFoci(finding);
 
@@ -541,10 +612,14 @@ export function myocardialCaptureFoci(
   if (!siteId || !findingUsesEctopyFocus(finding)) return [];
   const site = ectopySiteById(siteId);
   const atrial = isAtrialEctopySite(siteId);
-  const cycleSec = finding === "pvc" || finding === "pac" ? 7 : 1;
+  const cycleSec = finding === "pvc" || finding === "pac" ? 7 : findingIsMonoVt(finding) ? VT_STRIP_CYCLE_SEC : 1;
 
-  // Polymorphic / VF: several myocardial foci so the field isn't Purkinje-only
-  if (finding === "vtPoly" || finding === "torsades" || finding === "vfCoarse" || finding === "vfFine") {
+  // Polymorphic / VF: several myocardial foci so the field isn't Purkinje-only.
+  // A chosen VT site (including one of several, alternated per beat) stays a single focus.
+  if (
+    !preferSite &&
+    (finding === "vtPoly" || finding === "torsades" || finding === "vfCoarse" || finding === "vfFine")
+  ) {
     const ids: EctopySiteId[] =
       finding === "vfFine"
         ? ["lvApex", "rvApex", "lvLateral", "rvFreeWall"]

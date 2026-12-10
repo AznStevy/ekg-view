@@ -9,13 +9,10 @@ import {
   inSeptum,
   projectOntoMyocardialShell,
   projectOntoSeptum,
-  projectOntoShellTangent,
   ellipsoidNormal,
   ellipsoidNorm2,
   myocardialTravelDistance,
-  clampDirToAvPlane,
   septumCoords,
-  nearHisPenetration,
 } from "./heartEllipsoid";
 import {
   activationSeedKey,
@@ -26,19 +23,37 @@ import {
   type ActivationMapResult,
   type ActivationSeed,
 } from "./activationMap";
-import { fitCardiacVector } from "./leadAxes";
 import { KENT_ATRIAL_INSERT } from "./ectopyFocus";
-import type { ActiveFront, BranchWindow, PathwayProbePoint } from "./pathwayTiming";
+import {
+  anatomicAvPlane,
+  anatomicAvSide,
+  anatomicCanonical,
+  anatomicFieldSeeds,
+  anatomicFocusPosition,
+  anatomicResultantOrigin,
+  anatomicKentAtrialInsert,
+  avNearHis,
+  avSignedDistance,
+  clampDirToFibrousPlane,
+  isNearGreatVessel,
+  raCavalFreedom,
+  type FibrousAvPlane,
+  type HeartStyle,
+} from "./anatomicHeart";
+import type {
+  ActiveFront,
+  BranchWindow,
+  PathwayCurveLayout,
+  PathwayProbePoint,
+} from "./pathwayTiming";
 import {
   branchesForFinding,
+  DEFAULT_PATHWAY_CURVE_LAYOUT,
   effectiveImpulseWindow,
   findingUsesNsrPaperTiming,
   groupsForMark,
   NSR_PAPER_SEC,
   scaleIfNsrPaper,
-  PURKINJE_L_LAF_CURVES,
-  PURKINJE_L_LPF_CURVES,
-  PURKINJE_L_SEPTAL_CURVES,
 } from "./pathwayTiming";
 
 /** Expanding myocardial wavefront from a free focus (PVC / paced / VT). */
@@ -53,10 +68,14 @@ export type MyocardialFocusOpts = {
   waveDur?: number;
   /** Focus fire-pulse duration (cycle fraction) */
   fireDur?: number;
+  /** Cycle fraction when the marker fires (pacer spike); defaults to `t0` */
+  fireT0?: number;
   /** Which shell the wave drives (pace RA → atrial, RV/LV → ventricular) */
   tissue?: "atrial" | "ventricular";
   /** Myocardium vs His/LBAP conduction-tissue capture */
   capture?: "myocardium" | "conduction";
+  /** Named site / lead — lets the anatomic heart seat the focus on the real chamber */
+  label?: string;
 };
 
 function normalizeFoci(
@@ -76,11 +95,25 @@ export type PreExcitationOpts = {
 
 export type VectorView = {
   root: THREE.Group;
-  setMeanVisible: (v: boolean) => void;
   setFieldVisible: (v: boolean) => void;
+  /**
+   * Heart wall the activation blanket is painted on. Shares the live chamber
+   * geometry so the sheet rides the beat and covers the muscle continuously.
+   */
+  bindFieldShell: (shell: THREE.Object3D) => void;
   /** QRS width from earliest→latest ventricular LAT (seconds) */
   getQrsDurationSec: (cycleSec: number) => number;
   getQrsFrac: () => number;
+  /**
+   * How much of each blocked territory the myocardial wave has captured right now
+   * (0–1), so a blocked tract only engages passively once the field reaches it.
+   */
+  getPassiveEngage: () => { left: number; right: number; laf: number; lpf: number };
+  /**
+   * Atrial / ventricular activation strength (0–1) from live beads + field.
+   * Heartbeat uses this so contraction is locked to the same physiology.
+   */
+  getMechDrive: () => { atrial: number; ventricular: number };
   update: (opts: {
     mark: CycleMark;
     active: SegmentId[];
@@ -127,6 +160,25 @@ type FieldSample = {
   pvcBlend: number;
   /** Smoothed display color (avoids orange ↔ blue/green snaps) */
   colorSmooth: THREE.Color;
+  /**
+   * Transmural axis. Free wall: out of the chamber (endocardium → epicardium).
+   * Anatomic septum: LV side → RV side.
+   */
+  outward: THREE.Vector3;
+  septal?: boolean;
+  /**
+   * Chamber-relative position for left / right / fascicle logic (x > 0 LV free wall,
+   * x < 0 RV free wall, z > 0 anterior LV). Same object as `pos` on the simplified heart.
+   */
+  canon: THREE.Vector3;
+  /** > 0 ventricular side of the AV junction, < 0 atrial side */
+  avSide: number;
+  /** Sits where a Kent bundle bridges the AV groove */
+  kentCross: boolean;
+  /** This beat's atrial activation time, held so recovery follows the same sweep. */
+  atrialLatch: number;
+  /** Tract colour that activated this atrial sample (inherited when it has no own tract). */
+  atrialColor: number;
 };
 
 /** Short display lag: intact ventricular field is fully engaged near the R peak. */
@@ -134,6 +186,8 @@ type FieldSample = {
 const ARROW_AFTER_DEPOL_SEC = 0.003;
 
 const FIELD_REPOL_GREY = 0x9aa4ae;
+/** Atrial myocardial spread between neighbouring samples (~1 m/s; seconds per model unit). */
+const ATRIAL_MYO_SEC_PER_UNIT = 0.06;
 
 const SEGMENT_FIELD_COLOR: Partial<Record<SegmentId, number>> = {
   sa: 0xf0c040,
@@ -158,6 +212,29 @@ const SEGMENT_FIELD_COLOR: Partial<Record<SegmentId, number>> = {
 /**
  * Traveling activation front with a soft dissipating trail (not a hard snap-off).
  */
+/**
+ * Ventricular myocardium coverage across the cycle:
+ * fade in at LAT → crest → plateau through ST → soft fade across T → quiet.
+ * `recAge` is age since local recovery (negative = still plateau).
+ */
+function ventricularBlanket(age: number, recAge = -1): number {
+  if (!Number.isFinite(age) || age < -0.02) return 0;
+  if (age < 0) {
+    const x = (age + 0.02) / 0.02;
+    return 0.5 * x * x;
+  }
+  const crest = Math.exp(-age / 0.05);
+  let plateau = 0.4 + 0.35 * crest;
+  if (Number.isFinite(recAge) && recAge > -0.05) {
+    // Orderly recovery across the T window — no pop-off at APD.
+    if (recAge >= 0.32) return Math.max(0, crest * 0.08);
+    const u = Math.max(0, (recAge + 0.05) / 0.37);
+    const ease = (1 - u) * (1 - u);
+    plateau *= ease;
+  }
+  return Math.max(crest * 0.85, plateau);
+}
+
 function activationWavefront(age: number, width = 0.055): number {
   if (!Number.isFinite(age)) return 0;
   const w = Math.max(0.028, width);
@@ -172,6 +249,8 @@ function activationWavefront(age: number, width = 0.055): number {
 
 /**
  * Ventricular recovery envelope — crest at local recovery + soft T-wave trail.
+ * (Ventricular recovery times are remapped into the T window, so this trail
+ * stays inside the T segment on the strip.)
  */
 function recoveryEnvelope(age: number): number {
   if (!Number.isFinite(age) || age < -0.04) return 0;
@@ -182,6 +261,22 @@ function recoveryEnvelope(age: number): number {
   const crest = Math.exp(-(age * age) / (2 * 0.055 * 0.055));
   const trail = age < 0.48 ? Math.exp(-age / 0.2) * 0.7 : 0;
   return Math.max(crest, trail);
+}
+
+/**
+ * Atrial recovery (Ta) — shorter than ventricular T, but a smooth fade (not a cut).
+ * Crest near local recovery, then a brief trail that dies before mid-ST.
+ */
+function atrialRecoveryEnvelope(age: number): number {
+  if (!Number.isFinite(age) || age < -0.035) return 0;
+  if (age < 0) {
+    const x = 1 + age / 0.035;
+    return Math.max(0, x * x) * 0.7;
+  }
+  if (age > 0.22) return 0;
+  const crest = Math.exp(-(age * age) / (2 * 0.04 * 0.04));
+  const trail = Math.exp(-age / 0.09) * 0.55;
+  return Math.max(crest, trail) * 0.7;
 }
 
 /**
@@ -248,34 +343,31 @@ function isAtrialFrontId(id: SegmentId): boolean {
  * ventricle, except (1) AV-node → His penetration corridor, or (2) near an
  * accessory pathway when Kent is live.
  */
-function nearKentAvCross(pos: THREE.Vector3, nearestId: SegmentId): boolean {
+function nearKentAvCross(pos: THREE.Vector3, nearestId: SegmentId, plane: FibrousAvPlane): boolean {
   if (nearestId === "accessory" || nearestId === "accessoryR") return true;
-  // Left Kent hugs the mitral AV groove (at / below the fibrous plane); right Kent
-  // the tricuspid groove — allow a tall vertical band so a low annulus path still counts.
-  const py = AV_JUNCTION.planeY;
-  const nearGroove = pos.y < py + 0.14 && pos.y > py - 0.32;
-  if (!nearGroove) return false;
+  // Left Kent hugs the mitral AV groove; right Kent the tricuspid groove.
+  const side = avSignedDistance(plane, pos);
+  if (side > 0.32 || side < -0.14) return false;
   const leftKent = pos.x > 0.32 && pos.z > -0.2 && pos.z < 0.38;
   const rightKent = pos.x < -0.32 && pos.z > -0.08 && pos.z < 0.5;
   return leftKent || rightKent;
 }
 
 function atrialSourceMayDriveSample(
-  pos: THREE.Vector3,
-  tissue: FieldSample["tissue"],
-  nearestId: SegmentId,
+  s: FieldSample,
   accessoryLive: boolean,
   avNodeLive: boolean,
+  plane: FibrousAvPlane,
 ): boolean {
-  // Stay on the atrial side of the fibrous plane
-  if (tissue === "atrial" && pos.y >= AV_JUNCTION.planeY - 0.02) return true;
+  // Stay on the atrial side of the AV junction
+  if (s.tissue === "atrial" && s.avSide <= 0.02) return true;
   // Accessory pathway: atrial field may cross only near the Kent insertion
-  if (accessoryLive && nearKentAvCross(pos, nearestId)) return true;
+  if (accessoryLive && s.kentCross) return true;
   // AV node activation may engage the node / His gap only (not free-wall ventricle)
   if (
     avNodeLive &&
-    (nearestId === "av" || nearestId === "his") &&
-    nearHisPenetration(pos, AV_JUNCTION.hisGapR * 2.6)
+    (s.nearestId === "av" || s.nearestId === "his") &&
+    avNearHis(plane, s.pos, plane.hisGapR * 2.6)
   ) {
     return true;
   }
@@ -362,36 +454,34 @@ function hpsFieldBalance(id: SegmentId | undefined): number {
  * Soften that without forcing arrows apexward/down — basal trajectories should
  * keep their LAT direction and stop at the fibrous plane via length clipping.
  */
-function biasVentricularApexward(dir: THREE.Vector3, pos: THREE.Vector3): void {
-  if (pos.y <= AV_JUNCTION.planeY - 0.28) return;
-  const basal = Math.max(0, 1 - (AV_JUNCTION.planeY - pos.y) / 0.28);
-  // Remove circumferential (sideways ring) component in the XZ plane around the axis
-  const circX = -pos.z;
-  const circZ = pos.x;
-  const circLen = Math.hypot(circX, circZ);
+function biasVentricularApexward(dir: THREE.Vector3, s: FieldSample, plane: FibrousAvPlane): void {
+  const pos = s.pos;
+  const side = s.avSide;
+  if (side >= 0.28) return;
+  const basal = Math.max(0, 1 - side / 0.28);
+  const n = plane.normal;
+  const rx = pos.x - plane.origin.x;
+  const ry = pos.y - plane.origin.y;
+  const rz = pos.z - plane.origin.z;
+  const along = rx * n.x + ry * n.y + rz * n.z;
+  const px = rx - n.x * along;
+  const py = ry - n.y * along;
+  const pz = rz - n.z * along;
+  const cx = n.y * pz - n.z * py;
+  const cy = n.z * px - n.x * pz;
+  const cz = n.x * py - n.y * px;
+  const circLen = Math.hypot(cx, cy, cz);
   if (circLen > 1e-6) {
-    const ux = circX / circLen;
-    const uz = circZ / circLen;
-    const circDot = dir.x * ux + dir.z * uz;
-    dir.x -= ux * circDot * (0.55 + 0.35 * basal);
-    dir.z -= uz * circDot * (0.55 + 0.35 * basal);
+    const ux = cx / circLen;
+    const uy = cy / circLen;
+    const uz = cz / circLen;
+    const circDot = dir.x * ux + dir.y * uy + dir.z * uz;
+    const k = 0.55 + 0.35 * basal;
+    dir.x -= ux * circDot * k;
+    dir.y -= uy * circDot * k;
+    dir.z -= uz * circDot * k;
   }
   if (dir.lengthSq() > 1e-10) dir.normalize();
-}
-
-/**
- * Shorten an arrow so its tip stops at the AV fibrous plane when the trajectory
- * would cross it outside the His gap — keeps direction, clips length only.
- */
-function clipLenAtAvPlane(pos: THREE.Vector3, dir: THREE.Vector3, len: number): number {
-  if (len < 1e-4 || dir.lengthSq() < 1e-10 || Math.abs(dir.y) < 1e-6) return len;
-  const py = AV_JUNCTION.planeY;
-  const t = (py - pos.y) / dir.y;
-  if (t <= 0.012 || t >= len) return len;
-  const hitX = pos.x + dir.x * t;
-  const hitZ = pos.z + dir.z * t;
-  if (nearHisPenetration([hitX, py, hitZ], AV_JUNCTION.hisGapR * 1.2)) return len;
-  return Math.max(0.016, t * 0.92);
 }
 
 /** Inferior His propagation with mild divergence toward each side of the septum. */
@@ -399,11 +489,13 @@ function setHisPropagationDir(
   out: THREE.Vector3,
   samplePos: THREE.Vector3,
   frontPos: THREE.Vector3,
+  plane: FibrousAvPlane,
 ): void {
-  out.set(samplePos.x - frontPos.x, 0, samplePos.z - frontPos.z);
+  out.set(samplePos.x - frontPos.x, samplePos.y - frontPos.y, samplePos.z - frontPos.z);
+  out.addScaledVector(plane.normal, -out.dot(plane.normal));
   if (out.lengthSq() > 1e-8) out.normalize().multiplyScalar(0.28);
   else out.set(samplePos.x >= frontPos.x ? 0.22 : -0.22, 0, 0);
-  out.y = -1;
+  out.add(plane.normal);
   out.normalize();
 }
 
@@ -458,17 +550,21 @@ function fillChamberLocalRepolDir(
   depolDir: THREE.Vector3,
   localFiber: THREE.Vector3,
   originId: SegmentId | undefined,
-  pos: THREE.Vector3,
+  sample: FieldSample,
+  plane: FibrousAvPlane,
 ): void {
   if (depolDir.lengthSq() > 1e-10) out.copy(depolDir);
   else out.copy(localFiber);
   // Local Purkinje / bundle tangent keeps each chamber's own sense of travel
   out.lerp(localFiber, 0.45);
 
+  // The ±X suppression below is a simplified-heart rule (ventricles side by side on X).
+  const sideBySide = sample.canon === sample.pos;
+  const cx = sample.canon.x;
   const rightSide =
-    isRightHpsId(originId) || (!isLeftHpsId(originId) && pos.x < -0.06);
+    sideBySide && (isRightHpsId(originId) || (!isLeftHpsId(originId) && cx < -0.06));
   const leftSide =
-    isLeftHpsId(originId) || (!isRightHpsId(originId) && pos.x > 0.1);
+    sideBySide && (isLeftHpsId(originId) || (!isRightHpsId(originId) && cx > 0.1));
 
   if (rightSide) {
     // RV: suppress contralateral (+X / LV) pull from the global LAT gradient
@@ -480,14 +576,33 @@ function fillChamberLocalRepolDir(
     if (localFiber.x > 0) out.x += localFiber.x * 0.35;
   }
 
-  projectOntoShellTangent(out, pos);
-  biasVentricularApexward(out, pos);
+  projectSampleOntoWall(out, sample);
+  biasVentricularApexward(out, sample, plane);
   if (out.lengthSq() > 1e-10) out.normalize();
   else {
     out.copy(localFiber);
     if (out.lengthSq() > 1e-10) out.normalize();
-    else out.set(pos.x >= 0 ? 1 : -1, -0.55, 0).normalize();
+    else out.copy(plane.normal);
   }
+}
+
+function projectSampleOntoWall(dir: THREE.Vector3, s: FieldSample): THREE.Vector3 {
+  if (s.septal) {
+    if (dir.lengthSq() < 1e-10) dir.set(1, 0, 0);
+    else dir.normalize();
+    return dir;
+  }
+  const n = s.outward;
+  if (n.lengthSq() < 1e-10) {
+    if (dir.lengthSq() > 1e-10) dir.normalize();
+    return dir;
+  }
+  dir.addScaledVector(n, -dir.dot(n));
+  if (dir.lengthSq() < 1e-10) {
+    const up = Math.abs(n.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
+    dir.crossVectors(n, up);
+  }
+  return dir.normalize();
 }
 
 /**
@@ -513,16 +628,21 @@ function qrsDepolWindow(finding: FindingId, cycleSec = NSR_PAPER_SEC): { t0: num
     case "rbbbLpfb":
     case "ivcd":
       return { t0: 0.26 * s, t1: 0.52 * s };
+    // Span sets the paced QRS width on the strip: RV apex ~160 ms, septal/RVOT ~140,
+    // BiV ~130, His ~100, LBAP ~110.
     case "pacedVentricular":
-      return { t0: 0.28, t1: 0.54 };
+      return { t0: 0.19, t1: 0.37 };
     case "pacedDual":
+      return { t0: 0.31, t1: 0.48 };
     case "pacedRvSeptal":
     case "pacedRvot":
+      return { t0: 0.31, t1: 0.46 };
     case "pacedBiv":
-      return { t0: 0.38, t1: 0.64 };
+      return { t0: 0.31, t1: 0.45 };
     case "pacedHis":
+      return { t0: 0.34, t1: 0.445 };
     case "pacedLbap":
-      return { t0: 0.36, t1: 0.54 };
+      return { t0: 0.31, t1: 0.425 };
     case "pacedAtrial":
       return { t0: 0.32, t1: 0.44 };
     case "pvc":
@@ -531,7 +651,7 @@ function qrsDepolWindow(finding: FindingId, cycleSec = NSR_PAPER_SEC): { t0: num
     case "vtMonoRbbb":
       return { t0: 0.28, t1: 0.55 };
     default:
-      return { t0: 0.275 * s, t1: 0.38 * s };
+      return { t0: 0.26 * s, t1: 0.46 * s };
   }
 }
 
@@ -559,6 +679,9 @@ function findingUsesFixedQrsAlign(finding: FindingId): boolean {
     case "failureToSense":
     case "torsades":
     case "vtPoly":
+    case "vt":
+    case "vtMonoLbbb":
+    case "vtMonoRbbb":
     case "av3":
     case "av3Junctional":
     case "vfCoarse":
@@ -571,7 +694,8 @@ function findingUsesFixedQrsAlign(finding: FindingId): boolean {
 
 /** QRS onsets in a multi-beat schedule (His windows; Purkinje if no His). */
 function qrsBeatOnsets(branches: BranchWindow[]): number[] {
-  const his = branches.filter((b) => b.id === "his").map((b) => b.t0);
+  // A His window that stops part-way (Mobitz II block below the node) never reaches the QRS.
+  const his = branches.filter((b) => b.id === "his" && (b.u1 ?? 1) > 0.9).map((b) => b.t0);
   const src = his.length
     ? his
     : branches.filter((b) => b.id === "purkinjeL" || b.id === "purkinjeR").map((b) => b.t0);
@@ -630,14 +754,16 @@ function tWaveRepolWindow(finding: FindingId, cycleSec = NSR_PAPER_SEC): { t0: n
     case "ivcd":
       return { t0: 0.54 * s, t1: 0.78 * s };
     case "pacedVentricular":
-      return { t0: 0.56, t1: 0.82 };
+      return { t0: 0.455, t1: 0.715 };
     case "pacedDual":
+      return { t0: 0.555, t1: 0.795 };
     case "pacedRvSeptal":
     case "pacedRvot":
     case "pacedBiv":
-      return { t0: 0.66, t1: 0.9 };
+      return { t0: 0.565, t1: 0.805 };
     case "pacedHis":
     case "pacedLbap":
+      return { t0: 0.51, t1: 0.75 };
     case "pacedAtrial":
       return { t0: 0.54, t1: 0.78 };
     case "pvc":
@@ -665,7 +791,7 @@ function tWaveRepolWindow(finding: FindingId, cycleSec = NSR_PAPER_SEC): { t0: n
 function alignVentricularLatToQrs(
   map: ActivationMapResult,
   finding: FindingId,
-  samples: { tissue: string; pos: THREE.Vector3 }[],
+  samples: { tissue: string; pos: THREE.Vector3; canon?: THREE.Vector3 }[],
   syncChambers: boolean,
   cycleSec = NSR_PAPER_SEC,
 ): void {
@@ -695,6 +821,8 @@ function alignVentricularLatToQrs(
       return;
     }
     const shift = q0 - v0;
+    // Paced capture: the whole wall sweep fits the paced QRS on the strip.
+    const squeeze = finding.startsWith("paced") ? Math.min(1, targetSpan / (v1 - v0)) : 1;
     let minLat = Infinity;
     let maxLat = -Infinity;
     for (let i = 0; i < map.samples.length; i++) {
@@ -704,7 +832,10 @@ function alignVentricularLatToQrs(
       // QRS alignment may delay activation, but it must never move myocardium
       // ahead of the conduction-derived arrival that seeded the LAT map.
       const conductionLat = st.lat;
-      st.lat = Math.max(conductionLat, conductionLat + shift);
+      st.lat =
+        squeeze < 1
+          ? q0 + (conductionLat - v0) * squeeze
+          : Math.max(conductionLat, conductionLat + shift);
       st.recovery = st.lat + st.apd;
       minLat = Math.min(minLat, st.lat);
       maxLat = Math.max(maxLat, st.lat);
@@ -726,7 +857,7 @@ function alignVentricularLatToQrs(
     if (samples[i]?.tissue !== "ventricular") continue;
     const st = map.samples[i]!;
     if (st.lat >= 1e8) continue;
-    const side = sideOf(samples[i]!.pos);
+    const side = sideOf(samples[i]!.canon ?? samples[i]!.pos);
     if (side === "left") {
       l0 = Math.min(l0, st.lat);
       l1 = Math.max(l1, st.lat);
@@ -755,15 +886,16 @@ function alignVentricularLatToQrs(
     const st = map.samples[i]!;
     if (st.lat >= 1e8) continue;
     const conductionLat = st.lat;
-    const side = sideOf(samples[i]!.pos);
+    const side = sideOf(samples[i]!.canon ?? samples[i]!.pos);
     const alignedLat =
       side === "left"
         ? remap(conductionLat, l0, l1)
         : side === "right"
           ? remap(conductionLat, r0, r1)
           : remap(conductionLat, mid0, mid1);
-    // Keep local arrows causally behind their bundle/Purkinje arrival.
-    st.lat = Math.max(conductionLat, alignedLat);
+    // Sit the sweep on the QRS deflection itself. Order across the wall is kept;
+    // the clock is the strip, so the field is on while the tracing is moving.
+    st.lat = alignedLat;
     st.recovery = st.lat + st.apd;
   }
   let alignedMin = Infinity;
@@ -781,6 +913,227 @@ function alignVentricularLatToQrs(
 }
 
 /**
+ * Ventricular escape on a long strip: the map from a myocardial focus spreads in
+ * cycle fractions (~2 s on a 3.3 s loop). Squeeze it into one wide QRS from t0.
+ */
+function alignFocusLatToWideQrs(
+  map: ActivationMapResult,
+  samples: { tissue: string }[],
+  t0: number,
+  span: number,
+): void {
+  let a0 = Infinity;
+  let a1 = -Infinity;
+  for (let i = 0; i < map.samples.length; i++) {
+    const st = map.samples[i]!;
+    if (samples[i]?.tissue !== "ventricular" || st.lat >= 1e8) continue;
+    a0 = Math.min(a0, st.lat);
+    a1 = Math.max(a1, st.lat);
+  }
+  if (!(a1 > a0) || a1 - a0 <= span) return;
+  for (let i = 0; i < map.samples.length; i++) {
+    const st = map.samples[i]!;
+    if (samples[i]?.tissue !== "ventricular" || st.lat >= 1e8) continue;
+    st.lat = t0 + ((st.lat - a0) / (a1 - a0)) * span;
+    st.recovery = st.lat + st.apd;
+  }
+  map.ventLatMin = t0;
+  map.ventLatMax = map.ventLatMin + span;
+  map.qrsFrac = span;
+}
+
+const HPS_IDS = new Set<SegmentId>(["his", "rbb", "lbb", "lbba", "lbbp", "purkinjeL", "purkinjeR"]);
+
+/**
+ * Anatomic ventricles: the muscle is a shell. Activation leaves each conduction
+ * fibre when the impulse passes and spreads outward across that shell — a wave
+ * radiating from the tree, not a second copy of the fibre direction.
+ * Cycle fraction added per unit of distance away from the fibre.
+ */
+const RADIAL_SPEED = 0.42;
+/** Same speed for the part of the wave that then travels along the shell. */
+const SHELL_SPEED = 0.38;
+/** Ignore a fibre farther than this — it is across the cavity, not this wall. */
+const RADIAL_REACH = 0.46;
+
+function radiateFromConduction(
+  map: ActivationMapResult,
+  samples: { pos: THREE.Vector3; tissue: string; outward: THREE.Vector3 }[],
+  probes: PathwayProbePoint[],
+  branches: BranchWindow[],
+  lesions: Set<SegmentId>,
+  curveLayout: PathwayCurveLayout,
+  graph: ActivationGraph,
+  fascicle: { lafOnly: boolean; lpfOnly: boolean },
+): void {
+  const wins = new Map<string, { t0: number; t1: number } | null>();
+  const windowFor = (id: SegmentId, ci: number) => {
+    const key = `${id}:${ci}`;
+    if (wins.has(key)) return wins.get(key) ?? null;
+    const sched = branches.find(
+      (br) => br.id === id && !br.reverse && (br.curveIndex == null || br.curveIndex === ci),
+    );
+    const win = sched
+      ? effectiveImpulseWindow(sched, branches, lesions, ci, undefined, curveLayout)
+      : null;
+    wins.set(key, win);
+    return win;
+  };
+
+  type Source = { x: number; y: number; z: number; tFire: number; id: SegmentId; color: number };
+  const sources: Source[] = [];
+  for (const pr of probes) {
+    if (!HPS_IDS.has(pr.segmentId) || lesions.has(pr.segmentId)) continue;
+    const ci = pr.curveIndex ?? 0;
+    if (pr.segmentId === "purkinjeL") {
+      const fan = curveLayout.lvFan(ci);
+      if (fascicle.lafOnly && fan === "laf") continue;
+      if (fascicle.lpfOnly && fan === "lpf") continue;
+    }
+    const win = windowFor(pr.segmentId, ci);
+    if (!win) continue;
+    sources.push({
+      x: pr.pos[0]!,
+      y: pr.pos[1]!,
+      z: pr.pos[2]!,
+      tFire: win.t0 + pr.pathU * Math.max(1e-4, win.t1 - win.t0),
+      id: pr.segmentId,
+      color: pr.color,
+    });
+  }
+
+  const n = samples.length;
+  const lat = new Float64Array(n);
+  lat.fill(1e9);
+  const dir = samples.map(() => new THREE.Vector3());
+  const layOnWall = (i: number, vx: number, vy: number, vz: number) => {
+    const nrm = samples[i]!.outward;
+    const along = vx * nrm.x + vy * nrm.y + vz * nrm.z;
+    const tx = vx - nrm.x * along;
+    const ty = vy - nrm.y * along;
+    const tz = vz - nrm.z * along;
+    const tl = Math.hypot(tx, ty, tz);
+    if (tl > 1e-5) {
+      dir[i]!.set(tx / tl + nrm.x * 0.22, ty / tl + nrm.y * 0.22, tz / tl + nrm.z * 0.22).normalize();
+    } else if (nrm.lengthSq() > 1e-8) {
+      dir[i]!.copy(nrm);
+    }
+  };
+
+  for (let i = 0; i < n; i++) {
+    const s = samples[i]!;
+    if (s.tissue !== "ventricular") continue;
+    let best = 1e9;
+    let bx = 0;
+    let by = 0;
+    let bz = 0;
+    let bid: SegmentId = "purkinjeL";
+    let bcolor = 0x88f0c0;
+    for (const src of sources) {
+      const dx = s.pos.x - src.x;
+      const dy = s.pos.y - src.y;
+      const dz = s.pos.z - src.z;
+      const dist = Math.hypot(dx, dy, dz);
+      if (dist > RADIAL_REACH) continue;
+      // The fibre sits inside this wall. A probe on the far side of the cavity
+      // points against the outward normal and is not this sample's source.
+      const approach = dist > 1e-5 ? (dx * s.outward.x + dy * s.outward.y + dz * s.outward.z) / dist : 1;
+      if (approach < -0.2 && dist > 0.1) continue;
+      const t = src.tFire + dist * RADIAL_SPEED;
+      if (t < best) {
+        best = t;
+        bx = dx;
+        by = dy;
+        bz = dz;
+        bid = src.id;
+        bcolor = src.color;
+      }
+    }
+    if (!(best < 1e8)) continue;
+    lat[i] = best;
+    const st = map.samples[i]!;
+    st.lat = best;
+    st.originSegmentId = bid;
+    st.originColor = bcolor;
+    layOnWall(i, bx, by, bz);
+  }
+
+  // Whatever the tree doesn't reach directly, the wave continues across the shell.
+  type Heap = { i: number; t: number };
+  const heap: Heap[] = [];
+  const push = (entry: Heap) => {
+    let i = heap.length;
+    heap.push(entry);
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (heap[p]!.t <= entry.t) break;
+      heap[i] = heap[p]!;
+      i = p;
+    }
+    heap[i] = entry;
+  };
+  const pop = (): Heap | undefined => {
+    const root = heap[0];
+    const last = heap.pop();
+    if (!root || !last || heap.length === 0) return root;
+    let i = 0;
+    while (true) {
+      const l = i * 2 + 1;
+      if (l >= heap.length) break;
+      const r = l + 1;
+      const c = r < heap.length && heap[r]!.t < heap[l]!.t ? r : l;
+      if (heap[c]!.t >= last.t) break;
+      heap[i] = heap[c]!;
+      i = c;
+    }
+    heap[i] = last;
+    return root;
+  };
+  for (let i = 0; i < n; i++) {
+    if (lat[i]! < 1e8) push({ i, t: lat[i]! });
+  }
+  while (heap.length) {
+    const entry = pop()!;
+    if (entry.t > lat[entry.i]! + 1e-9) continue;
+    const neigh = graph.neighbors[entry.i] ?? [];
+    const nd = graph.dists[entry.i] ?? [];
+    const from = samples[entry.i]!.pos;
+    for (let k = 0; k < neigh.length; k++) {
+      const j = neigh[k]!;
+      if (samples[j]!.tissue !== "ventricular") continue;
+      const cand = lat[entry.i]! + nd[k]! * SHELL_SPEED;
+      if (cand + 1e-9 >= lat[j]!) continue;
+      lat[j] = cand;
+      const to = samples[j]!.pos;
+      layOnWall(j, to.x - from.x, to.y - from.y, to.z - from.z);
+      const st = map.samples[j]!;
+      st.lat = cand;
+      st.originSegmentId = map.samples[entry.i]!.originSegmentId;
+      st.originColor = map.samples[entry.i]!.originColor;
+      push({ i: j, t: cand });
+    }
+  }
+
+  let vmin = Infinity;
+  let vmax = -Infinity;
+  for (let i = 0; i < n; i++) {
+    if (!(lat[i]! < 1e8) || samples[i]!.tissue !== "ventricular") continue;
+    const st = map.samples[i]!;
+    const apd = st.apd > 0 ? st.apd : 0.26;
+    st.apd = apd;
+    st.recovery = lat[i]! + apd;
+    vmin = Math.min(vmin, lat[i]!);
+    vmax = Math.max(vmax, lat[i]!);
+  }
+  map.waveDir = dir;
+  if (vmin < 1e8) {
+    map.ventLatMin = vmin;
+    map.ventLatMax = vmax;
+    map.qrsFrac = Math.max(0.04, vmax - vmin);
+  }
+}
+
+/**
  * Remap ventricular recovery into the EKG T window (order-preserving).
  * Intact NSR: L and R each map onto the same T window so grey crests together.
  * With complete BBB: one global remap keeps delayed-chamber recovery late.
@@ -788,7 +1141,7 @@ function alignVentricularLatToQrs(
 function alignVentricularRecoveryToT(
   map: ActivationMapResult,
   finding: FindingId,
-  samples: { tissue: string; pos: THREE.Vector3 }[],
+  samples: { tissue: string; pos: THREE.Vector3; canon?: THREE.Vector3 }[],
   syncChambers: boolean,
   cycleSec = NSR_PAPER_SEC,
 ): void {
@@ -840,7 +1193,7 @@ function alignVentricularRecoveryToT(
     if (samples[i]?.tissue !== "ventricular") continue;
     const st = map.samples[i]!;
     if (st.lat >= 1e8) continue;
-    const side = sideOf(samples[i]!.pos);
+    const side = sideOf(samples[i]!.canon ?? samples[i]!.pos);
     if (side === "left") {
       l0 = Math.min(l0, st.recovery);
       l1 = Math.max(l1, st.recovery);
@@ -867,7 +1220,7 @@ function alignVentricularRecoveryToT(
     if (samples[i]?.tissue !== "ventricular") continue;
     const st = map.samples[i]!;
     if (st.lat >= 1e8) continue;
-    const side = sideOf(samples[i]!.pos);
+    const side = sideOf(samples[i]!.canon ?? samples[i]!.pos);
     if (side === "left") st.recovery = remap(st.recovery, l0, l1);
     else if (side === "right") st.recovery = remap(st.recovery, r0, r1);
     else st.recovery = remap(st.recovery, mid0, mid1);
@@ -876,58 +1229,53 @@ function alignVentricularRecoveryToT(
 }
 
 /**
- * Mean + field vectors driven by the same physiologic timeline as the EKG / impulse.
- * Resultant direction/strength follow the lead dipole; field follows myocardial LAT.
+ * Field overlay: follows myocardial LAT on the wall. Also drives contraction.
  */
-export function createActivationVectors(probes: PathwayProbePoint[]): VectorView {
+export function createActivationVectors(
+  probes: PathwayProbePoint[],
+  layout: HeartStyle = "simplified",
+  curveLayout: PathwayCurveLayout = DEFAULT_PATHWAY_CURVE_LAYOUT,
+): VectorView {
   const root = new THREE.Group();
-  root.name = "activationVectors";
-
-  const meanGroup = new THREE.Group();
-  meanGroup.name = "meanVectors";
-  meanGroup.visible = false;
+  root.name = layout === "anatomic" ? "activationVectorsAnatomic" : "activationVectors";
 
   const fieldGroup = new THREE.Group();
   fieldGroup.name = "vectorField";
   fieldGroup.visible = false;
 
-  /** Pathway-following arrows (His red, bundles, Purkinje) — Vectors button only. */
-  const pathwayGroup = new THREE.Group();
-  pathwayGroup.name = "pathwayVectors";
-  pathwayGroup.visible = false;
-
-  const meanArrow = makeArrow(0xf0c040, 1.35);
-  meanGroup.add(meanArrow);
-  /** Fixed teaching origin for the mathematical resultant — model center. */
-  const RESULTANT_ORIGIN = FIELD_ELLIPSOID.center.clone();
-
-  /** One arrow per currently activating anatomic curve (matches impulse pulse fronts). */
-  const BRANCH_ARROW_POOL = 96;
-  const branchArrows: THREE.ArrowHelper[] = [];
-  for (let i = 0; i < BRANCH_ARROW_POOL; i++) {
-    const a = makeArrow(0x3db8c8, 0.4);
-    a.visible = false;
-    branchArrows.push(a);
-    pathwayGroup.add(a);
-  }
-  /** Stable slot → pool index so fronts don't jump/blink when the list reshuffles */
-  const branchSlotToPool = new Map<string, number>();
-  const branchSlotOpacity = new Float32Array(BRANCH_ARROW_POOL);
-  const branchPoolFree: number[] = [];
-  for (let i = BRANCH_ARROW_POOL - 1; i >= 0; i--) branchPoolFree.push(i);
-
-  const waveMat = new THREE.MeshBasicMaterial({
-    color: 0x88f0c0,
-    transparent: true,
-    opacity: 0.3,
-    side: THREE.DoubleSide,
-    depthWrite: false,
-  });
-  const wavefront = new THREE.Mesh(new THREE.RingGeometry(0.12, 0.5, 48), waveMat);
-  meanGroup.add(wavefront);
+  /**
+   * The anatomic heart has no valve plane: tissue comes from the chamber a sample
+   * sits on and the AV junction is the groove between the meshes. `avPlane` is kept
+   * there only for the His corridor position and the base → apex axis.
+   */
+  const anat = layout === "anatomic";
+  const avPlane: FibrousAvPlane =
+    anat
+      ? anatomicAvPlane()
+      : {
+          origin: AV_JUNCTION.center.clone(),
+          normal: new THREE.Vector3(0, -1, 0),
+          hisGap: AV_JUNCTION.hisGap.clone(),
+          hisGapR: AV_JUNCTION.hisGapR,
+          radius: 0.72,
+          center: FIELD_ELLIPSOID.center.clone(),
+        };
+  /** Ventricular / model centre; field samples point outward from it. */
+  const HEART_CENTER = anat ? anatomicResultantOrigin() : avPlane.center.clone();
+  const avHisGap = avPlane.hisGap.clone();
+  /** Which side of the AV junction a moving impulse is on (+ ventricular, − atrial). */
+  const avSideAt = (p: THREE.Vector3): number =>
+    anat ? anatomicAvSide(p) : avSignedDistance(avPlane, p);
+  /** Simplified heart only: keep field current from crossing the flat fibrous plane. */
+  const clampAv = (pos: THREE.Vector3, dir: THREE.Vector3, anterograde = true): THREE.Vector3 =>
+    anat ? dir : clampDirToFibrousPlane(avPlane, pos, dir, anterograde);
+  const kentInsertAnat = anat
+    ? (["left", "right"] as const).map((side) => new THREE.Vector3(...anatomicKentAtrialInsert(side)))
+    : [];
+  const canonTmp = new THREE.Vector3();
 
   const insulator = new THREE.Mesh(
-    new THREE.RingGeometry(0.15, 0.72, 48),
+    new THREE.RingGeometry(avPlane.radius * 0.22, avPlane.radius, 48),
     new THREE.MeshBasicMaterial({
       color: 0xb0b8c0,
       transparent: true,
@@ -936,9 +1284,9 @@ export function createActivationVectors(probes: PathwayProbePoint[]): VectorView
       depthWrite: false,
     }),
   );
-  insulator.rotation.x = Math.PI / 2;
-  insulator.position.set(0.02, 0.04, -0.05);
-  fieldGroup.add(insulator);
+  insulator.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), avPlane.normal);
+  insulator.position.copy(avPlane.origin);
+  if (!anat) fieldGroup.add(insulator);
 
   const hisGap = new THREE.Mesh(
     new THREE.SphereGeometry(0.055, 12, 10),
@@ -949,8 +1297,8 @@ export function createActivationVectors(probes: PathwayProbePoint[]): VectorView
       depthWrite: false,
     }),
   );
-  hisGap.position.set(0.04, 0.02, -0.08);
-  fieldGroup.add(hisGap);
+  hisGap.position.copy(avHisGap);
+  if (!anat) fieldGroup.add(hisGap);
 
   const FOCUS_POOL = 4;
   const focusMarkers: THREE.Mesh[] = [];
@@ -1004,7 +1352,7 @@ export function createActivationVectors(probes: PathwayProbePoint[]): VectorView
     }
   }
 
-  function nearestProbe(pos: THREE.Vector3, tissue: "atrial" | "ventricular") {
+  function nearestProbe(pos: THREE.Vector3, tissue: "atrial" | "ventricular", cx = pos.x) {
     let best = 0;
     let bestD = Infinity;
     for (let i = 0; i < probes.length; i++) {
@@ -1032,8 +1380,8 @@ export function createActivationVectors(probes: PathwayProbePoint[]): VectorView
         if (isLeftHpsId(id)) d *= 0.55;
         else if (isRightHpsId(id)) d *= 1.45;
         // Hard: never bind LV free wall to right HPS or RV to left HPS
-        if (pos.x > 0.12 && isRightHpsId(id)) d *= 8;
-        if (pos.x < -0.12 && isLeftHpsId(id)) d *= 8;
+        if (cx > 0.12 && isRightHpsId(id)) d *= 8;
+        if (cx < -0.12 && isLeftHpsId(id)) d *= 8;
       }
       if (d < bestD) {
         bestD = d;
@@ -1043,27 +1391,51 @@ export function createActivationVectors(probes: PathwayProbePoint[]): VectorView
     return { idx: best, dist: Math.sqrt(bestD) };
   }
 
-  const minSep2 = 0.03 * 0.03;
-  const pushFieldSample = (x: number, y: number, z: number) => {
-    const septal = inSeptum([x, y, z]);
-    const n2 = ellipsoidNorm2([x, y, z]);
-    const inShell = n2 >= FIELD_ELLIPSOID.innerLimit && n2 <= FIELD_ELLIPSOID.outerLimit;
-    if (!septal && !inShell) return;
+  const minSep2 = layout === "anatomic" ? 0.034 * 0.034 : 0.048 * 0.048;
+  const pushFieldSample = (
+    x: number,
+    y: number,
+    z: number,
+    tissueHint?: FieldSample["tissue"],
+    outwardHint?: THREE.Vector3,
+    septalHint?: boolean,
+  ) => {
+    const probeTmp = new THREE.Vector3(x, y, z);
+    // Anatomic: the chamber decides the tissue, so the side is simply ± 1.
+    const side = anat
+      ? tissueHint === "atrial"
+        ? -1
+        : 1
+      : avSignedDistance(avPlane, probeTmp);
+    const septal = septalHint === true || (layout === "simplified" && inSeptum([x, y, z]));
+    if (layout === "simplified") {
+      const n2 = ellipsoidNorm2([x, y, z]);
+      const inShell = n2 >= FIELD_ELLIPSOID.innerLimit && n2 <= FIELD_ELLIPSOID.outerLimit;
+      if (!septal && !inShell) return;
+    }
 
     const inInsulator =
       !septal &&
-      Math.abs(y - AV_JUNCTION.planeY) < 0.07 &&
-      Math.hypot(x - AV_JUNCTION.hisGap.x, z - AV_JUNCTION.hisGap.z) > AV_JUNCTION.hisGapR;
-    const tissue: FieldSample["tissue"] = inInsulator
-      ? "insulator"
-      : y <= AV_JUNCTION.planeY
-        ? "ventricular"
-        : "atrial";
+      !tissueHint &&
+      Math.abs(side) < 0.07 &&
+      !avNearHis(avPlane, probeTmp, avPlane.hisGapR);
+    const tissue: FieldSample["tissue"] = tissueHint
+      ? tissueHint
+      : inInsulator
+        ? "insulator"
+        : side > 0
+          ? "ventricular"
+          : "atrial";
 
     // Thin skip only right under the fibrous plane on free wall — keep basal
     // ventricular field so arrows fill up toward the AV groove. Insulator samples
     // on the plane itself are kept (grey AV-plane markers).
-    if (tissue === "ventricular" && !septal && y > AV_JUNCTION.planeY - 0.08) {
+    if (
+      layout === "simplified" &&
+      tissue === "ventricular" &&
+      !septal &&
+      side < 0.08
+    ) {
       return;
     }
 
@@ -1089,6 +1461,14 @@ export function createActivationVectors(probes: PathwayProbePoint[]): VectorView
     ball.position.copy(pos);
     fieldGroup.add(ball);
 
+    const outward =
+      outwardHint?.clone().normalize() ??
+      (layout === "anatomic"
+        ? pos.clone().sub(HEART_CENTER)
+        : ellipsoidNormal(pos));
+    if (outward.lengthSq() < 1e-10) outward.set(0, 1, 0);
+    else outward.normalize();
+
     if (tissue === "insulator") {
       // AV fibrous plane markers — dots only, never up-arrows (insulator has no current)
       samples.push({
@@ -1106,26 +1486,44 @@ export function createActivationVectors(probes: PathwayProbePoint[]): VectorView
         glow: 0,
         pvcBlend: 0,
         colorSmooth: new THREE.Color(0x9aa4ae),
+        outward,
+        septal,
+        canon: pos,
+        avSide: side,
+        kentCross: false,
+        atrialLatch: Number.NaN,
+        atrialColor: 0x9aa4ae,
       });
       return;
     }
 
-    const { idx, dist } = nearestProbe(pos, tissue === "atrial" ? "atrial" : "ventricular");
+    const canon = anat ? anatomicCanonical(pos) : pos;
+    const { idx, dist } = nearestProbe(
+      pos,
+      tissue === "atrial" ? "atrial" : "ventricular",
+      canon.x,
+    );
     const pr = probes[idx]!;
+    const kentCross = anat
+      ? kentInsertAnat.some((k) => k.distanceToSquared(pos) < 0.3 * 0.3)
+      : nearKentAvCross(pos, pr.segmentId, avPlane);
     const tangent = probeTan[idx]!.clone();
     // Ventricular free-wall: keep pathway tangent only — an outward probe→sample
     // blend made arrows look radial / disorganized on the shell.
     const dir = tangent.clone();
-    if (tissue !== "ventricular" || inSeptum(pos)) {
-      const outward = pos.clone().sub(probePos[idx]!);
-      if (outward.lengthSq() > 1e-8) {
-        outward.normalize();
-        dir.multiplyScalar(0.85).addScaledVector(outward, 0.15);
+    if (tissue !== "ventricular" || septal) {
+      const fromProbe = pos.clone().sub(probePos[idx]!);
+      if (fromProbe.lengthSq() > 1e-8) {
+        fromProbe.normalize();
+        dir.multiplyScalar(0.85).addScaledVector(fromProbe, 0.15);
       }
     }
     if (dir.lengthSq() < 1e-6) dir.copy(tangent);
     else dir.normalize();
-    projectOntoShellTangent(dir, pos);
+    if (!septal && outward.lengthSq() > 1e-10) {
+      dir.addScaledVector(outward, -dir.dot(outward));
+      if (dir.lengthSq() > 1e-10) dir.normalize();
+    }
 
     const pathTime = pr.enterT + (pr.exitT - pr.enterT) * pr.pathU;
     samples.push({
@@ -1143,20 +1541,40 @@ export function createActivationVectors(probes: PathwayProbePoint[]): VectorView
       glow: 0,
       pvcBlend: 0,
       colorSmooth: new THREE.Color(pr.color),
+      outward,
+      septal,
+      canon,
+      avSide: side,
+      kentCross,
+      atrialLatch: Number.NaN,
+      atrialColor: pr.color,
     });
   };
 
+  if (anat) {
+    // Chamber walls only — no valve plane, no insulator markers.
+    for (const s of anatomicFieldSeeds()) {
+      pushFieldSample(
+        s.x,
+        s.y,
+        s.z,
+        s.atrial ? "atrial" : "ventricular",
+        new THREE.Vector3(s.nx, s.ny, s.nz),
+        s.septal,
+      );
+    }
+  } else {
   // Free-wall shell: fine angular lattice on mid-wall depths.
   // One coherent surface family (not epi/endo extremes fighting each other).
   {
     const { center, radius, innerLimit, outerLimit } = FIELD_ELLIPSOID;
-    const depthFracs = [0.38, 0.68];
-    const nLat = 25;
+    const depthFracs = [0.42, 0.72];
+    const nLat = 18;
     for (let iLat = 0; iLat < nLat; iLat++) {
       const lat = -Math.PI * 0.5 + ((iLat + 0.5) / nLat) * Math.PI;
       const cosLat = Math.cos(lat);
       const sinLat = Math.sin(lat);
-      const nLon = Math.max(15, Math.round(18 + 22 * Math.abs(cosLat)));
+      const nLon = Math.max(12, Math.round(14 + 16 * Math.abs(cosLat)));
       for (let iLon = 0; iLon < nLon; iLon++) {
         const lon = ((iLon + 0.5) / nLon) * Math.PI * 2;
         const ux = cosLat * Math.cos(lon);
@@ -1165,34 +1583,9 @@ export function createActivationVectors(probes: PathwayProbePoint[]): VectorView
         for (const df of depthFracs) {
           const n2 = innerLimit + df * (outerLimit - innerLimit);
           const s = Math.sqrt(n2);
-          const x = ux * s * radius.x;
+          const x = center.x + ux * s * radius.x;
           const y = center.y + uy * s * radius.y;
-          const z = uz * s * radius.z;
-          if (inSeptum([x, y, z])) continue;
-          pushFieldSample(x, y, z);
-        }
-      }
-    }
-    // Extra LV free-wall samples — densify left territory on the same mid-wall band
-    const nLatL = 20;
-    for (let iLat = 0; iLat < nLatL; iLat++) {
-      const lat = -Math.PI * 0.45 + ((iLat + 0.5) / nLatL) * Math.PI * 0.85;
-      const cosLat = Math.cos(lat);
-      const sinLat = Math.sin(lat);
-      const nLon = Math.max(12, Math.round(15 + 18 * Math.abs(cosLat)));
-      for (let iLon = 0; iLon < nLon; iLon++) {
-        // +x hemisphere only (LV)
-        const lon = -Math.PI * 0.48 + ((iLon + 0.5) / nLon) * Math.PI * 0.96;
-        const ux = cosLat * Math.cos(lon);
-        if (ux < 0.08) continue;
-        const uy = sinLat;
-        const uz = cosLat * Math.sin(lon);
-        for (const df of [0.4, 0.7]) {
-          const n2 = innerLimit + df * (outerLimit - innerLimit);
-          const s = Math.sqrt(n2);
-          const x = ux * s * radius.x;
-          const y = center.y + uy * s * radius.y;
-          const z = uz * s * radius.z;
+          const z = center.z + uz * s * radius.z;
           if (inSeptum([x, y, z])) continue;
           pushFieldSample(x, y, z);
         }
@@ -1260,8 +1653,8 @@ export function createActivationVectors(probes: PathwayProbePoint[]): VectorView
         let uy = (py - center.y) / (s * radius.y);
         if (Math.abs(uy) > 0.92) continue;
         const horiz = Math.sqrt(Math.max(0, 1 - uy * uy));
-        const x = ux * horiz * s * radius.x;
-        const z = uz * horiz * s * radius.z;
+        const x = center.x + ux * horiz * s * radius.x;
+        const z = center.z + uz * horiz * s * radius.z;
         if (inSeptum([x, py, z])) continue;
         // Exact plane → insulator dots (complete ring)
         pushFieldSample(x, py, z);
@@ -1289,9 +1682,9 @@ export function createActivationVectors(probes: PathwayProbePoint[]): VectorView
         for (const df of [0.35, 0.62, 0.85]) {
           const n2 = innerLimit + df * (outerLimit - innerLimit);
           const s = Math.sqrt(n2);
-          const x = ux * s * radius.x;
+          const x = center.x + ux * s * radius.x;
           const y = center.y + uy * s * radius.y;
-          const z = uz * s * radius.z;
+          const z = center.z + uz * s * radius.z;
           if (y < AV_JUNCTION.planeY + 0.03) continue;
           if (inSeptum([x, y, z])) continue;
           pushFieldSample(x, y, z);
@@ -1310,9 +1703,9 @@ export function createActivationVectors(probes: PathwayProbePoint[]): VectorView
         const n2 = innerLimit + df * (outerLimit - innerLimit);
         const s = Math.sqrt(n2);
         const horiz = Math.sqrt(Math.max(0, 1 - uy * uy * 0.35));
-        const x = ux * horiz * s * radius.x * 0.92;
+        const x = center.x + ux * horiz * s * radius.x * 0.92;
         const y = center.y + uy * s * radius.y;
-        const z = uz * horiz * s * radius.z;
+        const z = center.z + uz * horiz * s * radius.z;
         if (y < AV_JUNCTION.planeY - 0.02) continue;
         if (x > 0.12) continue;
         if (inSeptum([x, y, z])) continue;
@@ -1320,11 +1713,208 @@ export function createActivationVectors(probes: PathwayProbePoint[]): VectorView
       }
     }
   }
+  } // ellipsoid field layout
 
-  root.add(meanGroup, pathwayGroup, fieldGroup);
+  root.add(fieldGroup);
 
-  const sampleInputs = samples.map((s) => ({ pos: s.pos, tissue: s.tissue }));
-  const activationGraph: ActivationGraph = buildActivationGraph(sampleInputs);
+  /**
+   * Continuous activation blanket: translucent overlays that share the chamber
+   * geometry. Each vertex blends nearby field samples so the covered region
+   * grows as one sheet across the wall, not as separate discs.
+   */
+  type BlanketMesh = {
+    mesh: THREE.Mesh;
+    act: Float32Array;
+    color: Float32Array;
+    nearest: Int32Array;
+    weights: Float32Array;
+    /** 0 on non-myocardium (e.g. RA caval stubs); 1 elsewhere. */
+    mask: Float32Array;
+    k: number;
+  };
+  const blanketMeshes: BlanketMesh[] = [];
+  const blanketMat = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    vertexShader: `
+      attribute float act;
+      attribute vec3 blanketColor;
+      varying float vAct;
+      varying vec3 vColor;
+      void main() {
+        vAct = act;
+        vColor = blanketColor;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      varying float vAct;
+      varying vec3 vColor;
+      void main() {
+        float a = smoothstep(0.04, 0.22, vAct) * 0.82;
+        if (a < 0.03) discard;
+        float rim = smoothstep(0.35, 0.95, vAct);
+        vec3 lit = mix(vColor, vec3(1.0, 0.97, 0.9), 0.18 * rim);
+        gl_FragColor = vec4(lit, a * (0.55 + 0.45 * rim));
+      }
+    `,
+  });
+  const BLANKET_K = 5;
+  const blanketSigma = anat ? 0.13 : 0.11;
+  const blanketNames = anat
+    ? new Set(["lv", "rv", "la", "ra"])
+    : new Set(["heartBody", "ivSeptum"]);
+
+  function bindFieldShell(shell: THREE.Object3D) {
+    for (const b of blanketMeshes) {
+      b.mesh.parent?.remove(b.mesh);
+    }
+    blanketMeshes.length = 0;
+    if (samples.length < 1) return;
+    root.updateWorldMatrix(true, true);
+    shell.updateWorldMatrix(true, true);
+    const rootWorld = root.matrixWorld;
+    const local = new THREE.Vector3();
+    const sampleLocal = new THREE.Vector3();
+    const toMesh = new THREE.Matrix4();
+    const dists = new Float64Array(BLANKET_K);
+
+    shell.traverse((obj) => {
+      if (!(obj instanceof THREE.Mesh) || !blanketNames.has(obj.name)) return;
+      const geo = obj.geometry;
+      const posAttr = geo.getAttribute("position");
+      if (!(posAttr instanceof THREE.BufferAttribute)) return;
+      obj.updateWorldMatrix(true, false);
+      // Field samples live in the vectors root; vertices are in this mesh's local frame.
+      toMesh.copy(obj.matrixWorld).invert().multiply(rootWorld);
+      // Scale σ into this mesh's local units (ellipsoid body is a unit sphere).
+      const sx = obj.scale.x || 1;
+      const sigma = blanketSigma / Math.max(0.2, Math.abs(sx));
+      const inv2 = 1 / (2 * sigma * sigma);
+      const nVert = posAttr.count;
+      const act = new Float32Array(nVert);
+      const color = new Float32Array(nVert * 3);
+      const nearest = new Int32Array(nVert * BLANKET_K);
+      const weights = new Float32Array(nVert * BLANKET_K);
+      const mask = new Float32Array(nVert);
+      const sheetTissue = obj.name === "la" || obj.name === "ra" ? "atrial" : "ventricular";
+      const skipCaval = obj.name === "ra";
+      const skipVesselMouth = obj.name === "rv" || obj.name === "lv";
+      for (let i = 0; i < nVert; i++) {
+        local.fromBufferAttribute(posAttr, i);
+        // Rest-pose: caval stubs / PA–aorta mouths must not light with the wall wave.
+        const vesselMouth = skipVesselMouth && isNearGreatVessel(local.x, local.y, local.z);
+        mask[i] = vesselMouth ? 0 : skipCaval ? raCavalFreedom(local.x, local.y, local.z) : 1;
+        if (mask[i]! < 0.02) mask[i] = 0;
+        for (let k = 0; k < BLANKET_K; k++) {
+          dists[k] = Infinity;
+          nearest[i * BLANKET_K + k] = 0;
+          weights[i * BLANKET_K + k] = 0;
+        }
+        if (mask[i] === 0) continue;
+        for (let si = 0; si < samples.length; si++) {
+          // The AV ring insulates: a chamber's sheet only reads its own muscle.
+          if (samples[si]!.tissue !== sheetTissue) continue;
+          sampleLocal.copy(samples[si]!.pos).applyMatrix4(toMesh);
+          const d = local.distanceToSquared(sampleLocal);
+          let place = BLANKET_K - 1;
+          if (d >= dists[place]!) continue;
+          while (place > 0 && d < dists[place - 1]!) {
+            dists[place] = dists[place - 1]!;
+            nearest[i * BLANKET_K + place] = nearest[i * BLANKET_K + place - 1]!;
+            place--;
+          }
+          dists[place] = d;
+          nearest[i * BLANKET_K + place] = si;
+        }
+        for (let k = 0; k < BLANKET_K; k++) {
+          const d = dists[k]!;
+          weights[i * BLANKET_K + k] = Number.isFinite(d) ? Math.exp(-d * inv2) : 0;
+        }
+      }
+      geo.setAttribute("act", new THREE.BufferAttribute(act, 1));
+      geo.setAttribute("blanketColor", new THREE.BufferAttribute(color, 3));
+      const overlay = new THREE.Mesh(geo, blanketMat);
+      overlay.name = `blanket-${obj.name}`;
+      overlay.renderOrder = 3;
+      overlay.frustumCulled = false;
+      overlay.visible = false;
+      // Same parent and transform as the chamber so shared geometry rides the beat.
+      obj.parent?.add(overlay);
+      overlay.position.copy(obj.position);
+      overlay.quaternion.copy(obj.quaternion);
+      overlay.scale.copy(obj.scale);
+      // Sit just outside the wall so the sheet reads on top of the muscle.
+      overlay.scale.multiplyScalar(1.012);
+      blanketMeshes.push({ mesh: overlay, act, color, nearest, weights, mask, k: BLANKET_K });
+    });
+  }
+
+  function paintBlanket() {
+    const on = fieldGroup.visible;
+    for (const b of blanketMeshes) {
+      b.mesh.visible = on;
+      if (!on) continue;
+      const { act, color, nearest, weights, mask, k } = b;
+      const nVert = act.length;
+      for (let i = 0; i < nVert; i++) {
+        if (mask[i] === 0) {
+          act[i] = 0;
+          continue;
+        }
+        let a = 0;
+        let cr = 0;
+        let cg = 0;
+        let cb = 0;
+        let wSum = 0;
+        for (let j = 0; j < k; j++) {
+          const si = nearest[i * k + j]!;
+          const w = weights[i * k + j]!;
+          if (w < 1e-5) continue;
+          const s = samples[si]!;
+          const glow = s.glow;
+          if (glow * w > a) a = glow * w;
+          const cw = w * Math.max(0.05, glow);
+          cr += s.colorSmooth.r * cw;
+          cg += s.colorSmooth.g * cw;
+          cb += s.colorSmooth.b * cw;
+          wSum += cw;
+        }
+        act[i] = a * mask[i]!;
+        if (wSum > 1e-6) {
+          color[i * 3] = cr / wSum;
+          color[i * 3 + 1] = cg / wSum;
+          color[i * 3 + 2] = cb / wSum;
+        } else {
+          color[i * 3] = 0.2;
+          color[i * 3 + 1] = 0.55;
+          color[i * 3 + 2] = 0.7;
+        }
+      }
+      const actAttr = b.mesh.geometry.getAttribute("act");
+      const colAttr = b.mesh.geometry.getAttribute("blanketColor");
+      if (actAttr) actAttr.needsUpdate = true;
+      if (colAttr) colAttr.needsUpdate = true;
+    }
+  }
+
+  // Anatomic samples carry their own wall axis, septal flag and chamber-relative
+  // position; the simplified heart derives all three from the ellipsoid.
+  const sampleInputs = samples.map((s) =>
+    anat
+      ? { pos: s.pos, tissue: s.tissue, outward: s.outward, septal: s.septal === true, canon: s.canon }
+      : { pos: s.pos, tissue: s.tissue },
+  );
+  const activationGraph: ActivationGraph = anat
+    ? buildActivationGraph(sampleInputs, 1.15, {
+        // Atria and ventricles are already separate tissues on the graph.
+        crosses: () => false,
+        distance: (a, b) => a.distanceTo(b),
+      })
+    : buildActivationGraph(sampleInputs);
+  /** Chamber-relative x of each pathway probe (seed selection by ventricle). */
+  const probeCx = probes.map((p, i) => (anat ? anatomicCanonical(probePos[i]!, canonTmp).x : p.pos[0]!));
   const focusDistanceCache = new Map<string, Float32Array>();
   const distancesFromFocus = (pos: THREE.Vector3): Float32Array => {
     const key = `${pos.x.toFixed(4)},${pos.y.toFixed(4)},${pos.z.toFixed(4)}`;
@@ -1332,74 +1922,135 @@ export function createActivationVectors(probes: PathwayProbePoint[]): VectorView
     if (hit) return hit;
     const values = new Float32Array(samples.length);
     for (let i = 0; i < samples.length; i++) {
-      values[i] = myocardialTravelDistance(pos, samples[i]!.pos);
+      values[i] =
+        layout === "anatomic"
+          ? pos.distanceTo(samples[i]!.pos)
+          : myocardialTravelDistance(pos, samples[i]!.pos);
     }
     focusDistanceCache.set(key, values);
     return values;
+  };
+  /**
+   * Pacing / ectopy sites are authored for the simplified heart. On the anatomic
+   * heart they are re-seated on the real chamber by name (RV apex, LSPV, …).
+   */
+  const anatomicFocusCache = new Map<string, THREE.Vector3>();
+  const anatomicFocusPos = (f: MyocardialFocusOpts): THREE.Vector3 => {
+    const tissue = f.tissue ?? "ventricular";
+    const key = `${f.label ?? ""}|${tissue}|${f.pos[0].toFixed(3)},${f.pos[1].toFixed(3)},${f.pos[2].toFixed(3)}`;
+    let hit = anatomicFocusCache.get(key);
+    if (!hit) {
+      hit = new THREE.Vector3(...anatomicFocusPosition(f.label, tissue, f.pos));
+      anatomicFocusCache.set(key, hit);
+    }
+    return hit;
+  };
+  /** Wall axis of the field sample nearest a point (focus marker orientation). */
+  const nearestSampleOutward = (p: THREE.Vector3): THREE.Vector3 => {
+    let best: FieldSample | null = null;
+    let bestD = Infinity;
+    for (const s of samples) {
+      const d = s.pos.distanceToSquared(p);
+      if (d < bestD) {
+        bestD = d;
+        best = s;
+      }
+    }
+    return best ? best.outward.clone() : new THREE.Vector3(0, 1, 0);
   };
   // Multi-beat PAC/PVC/AFib loops revisit a small set of seed configurations.
   // Retain those maps instead of rebuilding Dijkstra whenever the active beat changes.
   const activationMapCache = new Map<string, ActivationMapResult>();
   const ACTIVATION_MAP_CACHE_LIMIT = 10;
 
-  const tmpSum = new THREE.Vector3();
-  const tmpOrigin = new THREE.Vector3();
   const tmpToFront = new THREE.Vector3();
   const tmpOutward = new THREE.Vector3();
   const tmpPathDir = new THREE.Vector3();
   const tmpFieldAcc = new THREE.Vector3();
   const tmpContribDir = new THREE.Vector3();
   const tmpFocusDir = new THREE.Vector3();
-  /** Smoothed resultant — direction/strength track the EKG dipole; origin tracks the front. */
-  const smoothMeanDir = new THREE.Vector3(0.45, -0.72, 0.22).normalize();
-  const smoothMeanOrigin = RESULTANT_ORIGIN.clone();
-  let smoothMeanStrength = 0;
-  let smoothMeanReady = false;
-  let smoothMeanColor = new THREE.Color(0xf0c040);
-  let smoothWaveColor = new THREE.Color(0xf0c040);
-  let lastFindingForMean: FindingId | null = null;
   const tmpWaveColor = new THREE.Color();
   const tmpEctopyColor = new THREE.Color();
   /** Latest ventricular LAT span (cycle fraction) from activation map */
   let lastQrsFrac = 0.12;
+  const passiveEngage = { left: 0, right: 0, laf: 0, lpf: 0 };
+  /** Electromechanical drive — same bead/field activation the overlays use. */
+  let mechAtrial = 0;
+  let mechVentricular = 0;
 
-/**
- * Instantaneous ECG dipole from the same lead voltages drawn on the strip.
- * leadAxes: +X left, +Y inferior, +Z anterior.
- * heart model: +X left, +Y superior, +Z anterior → negate Y.
- *
- * Mean QRS teaching axis is mostly frontal (~+40° left-inferior, mild anterior).
- * Keep enough precordial Z so RBBB (anterior) / LBBB (posterior) read on the arrow.
- */
-function meanFromLeads(leads?: Partial<Record<LeadId, number>>): {
-  dir: THREE.Vector3;
-  strength: number;
-} | null {
-  if (!leads) return null;
-  const v = fitCardiacVector(leads);
-  const z = (v.z ?? 0) * 0.85;
-  const model = new THREE.Vector3(v.x, -v.y, z);
-  const m = model.length();
-  if (m < 1e-5) return null;
-  return {
-    dir: model.multiplyScalar(1 / m),
-    strength: Math.min(1.15, m * 0.78),
-  };
-}
-
-function ekgMagnitude(leads?: Partial<Record<LeadId, number>>): number {
-  if (!leads) return 1;
-  const keys: LeadId[] = ["I", "II", "III", "V1", "V2", "V3", "V4", "V5", "V6"];
-  let s = 0;
-  let n = 0;
-  for (const k of keys) {
-    const v = leads[k];
-    if (v == null) continue;
-    s += v * v;
-    n++;
+  function isVentFrontId(id: SegmentId): boolean {
+    return (
+      id === "his" ||
+      id === "rbb" ||
+      id === "lbb" ||
+      id === "lbba" ||
+      id === "lbbp" ||
+      id === "purkinjeR" ||
+      id === "purkinjeL" ||
+      id === "myocardiumV" ||
+      id === "accessory" ||
+      id === "accessoryR"
+    );
   }
-  if (!n) return 1;
-  return Math.min(1.8, Math.max(0.15, Math.sqrt(s / n) * 1.4));
+
+  /**
+   * Contraction drive from live beads + cycle phase + optional field averages.
+   * Phase envelopes keep systole through ST and ease off across T (EM coupling).
+   */
+  function applyMechDrive(
+    opts: { mark: CycleMark; fronts?: ActiveFront[]; finding?: FindingId; tCycle?: number },
+    fieldAvg: { atrial: number; ventricular: number },
+    /** Paced: whether each chamber's lead has captured yet this beat. */
+    paceCaptured?: { atrial: boolean; ventricular: boolean },
+  ) {
+    let aFront = 0;
+    let vFront = 0;
+    // A paced chamber contracts only after its lead captures it — not on the
+    // spike's strip window or on beads passing through.
+    for (const f of paceCaptured ? [] : opts.fronts ?? []) {
+      const p = 0.2 + 0.8 * Math.min(1, Math.max(0, f.progress));
+      if (isAtrialFrontId(f.id)) aFront = Math.max(aFront, 0.85);
+      else if (isVentFrontId(f.id)) vFront = Math.max(vFront, p);
+    }
+    const mark = opts.mark;
+    let aPhase = 0;
+    let vPhase = 0;
+    if (mark === "P") aPhase = 0.85;
+    else if (mark === "PR") aPhase = 0.4;
+    else if (mark === "QRS") {
+      vPhase = 0.7 + 0.3 * Math.min(1, vFront || 0.5);
+      aPhase = 0.08;
+    } else if (mark === "ST") {
+      vPhase = 0.92; // mechanical systole peaks after electrical QRS
+      aPhase = 0;
+    } else if (mark === "T") {
+      vPhase = 0.55; // relaxes across T with the recovery field
+      aPhase = 0;
+    }
+    if (paceCaptured && !paceCaptured.atrial) aPhase = 0;
+    if (paceCaptured && !paceCaptured.ventricular) vPhase = 0;
+    if (opts.finding === "afib") aPhase = Math.max(aPhase, 0.45);
+    if (opts.finding === "vfCoarse" || opts.finding === "vfFine") vPhase = Math.max(vPhase, 0.55);
+
+    const aTarget = Math.min(1, Math.max(aFront, aPhase, fieldAvg.atrial * 1.15));
+    const vTarget = Math.min(1, Math.max(vFront, vPhase, fieldAvg.ventricular * 1.15));
+    // Smooth — fade in/out with the cycle, never snap.
+    mechAtrial += (aTarget - mechAtrial) * 0.28;
+    mechVentricular += (vTarget - mechVentricular) * 0.22;
+    if (mechAtrial < 0.01) mechAtrial = 0;
+    if (mechVentricular < 0.01) mechVentricular = 0;
+  }
+
+/** Focus marker flash: near-instant rise at the fire time, then a smooth decay. */
+function fireEnvelope(u: number): number {
+  const x = Math.min(1, Math.max(0, u));
+  const attack = 0.12;
+  if (x < attack) {
+    const k = x / attack;
+    return k * k * (3 - 2 * k);
+  }
+  const d = (x - attack) / (1 - attack);
+  return (1 - d) * (1 - d);
 }
 
 /**
@@ -1442,171 +2093,6 @@ function _repolFlipsDepolUnused(finding: FindingId, mark: CycleMark): boolean {
 }
 void _repolFlipsDepolUnused;
 
-/** Distal terminals — vectors may finish / tip-hold here */
-function isTerminalSegment(id: SegmentId): boolean {
-  return id === "purkinjeL" || id === "purkinjeR" || id === "avnrtSlow" || id === "avnrtFast";
-}
-
-/** Stable arrow slot: flutter is one ring; AVNRT keeps both limbs visible */
-function pathwayVectorSlotKey(f: ActiveFront): string {
-  if (f.id === "flutter") return "loop:flutter";
-  // Slow and fast are different anatomic limbs — never collapse them into one arrow
-  if (f.id === "avnrtSlow" || f.id === "avnrtFast") {
-    return `avnrt:${f.id}:${f.reverse ? "r" : "a"}`;
-  }
-  return `${f.id}:${f.curveIndex ?? 0}:${f.reverse ? "r" : "a"}`;
-}
-
-/**
- * Pathway vectors follow conduction along the tract. Allow travel all the way to
- * the distal end — a new wavefront behind must not hide an unfinished front.
- */
-function pathwayVectorVisible(f: ActiveFront): boolean {
-  const p = Math.min(1, Math.max(0, f.progress));
-  if (f.id === "flutter") {
-    return !f.tipHold;
-  }
-  if (isTerminalSegment(f.id)) {
-    // Skip only the proximal junction bead; tip-hold stays visible so the wave finishes
-    return p >= 0.04;
-  }
-  // Intermediate tracts: soft skip of the proximal junction only
-  if (p < 0.04) return false;
-  return true;
-}
-
-  function updateBranchArrows(
-    fronts: ActiveFront[],
-    opts: { mark: CycleMark; finding: FindingId; mag: number },
-  ) {
-    // NSR-style idle: no pathway vectors on TP. AFib keeps atrial fronts live.
-    if (
-      opts.mark === "TP" &&
-      opts.finding !== "afib" &&
-      opts.finding !== "avnrtTypical" &&
-      opts.finding !== "avnrtAtypical"
-    ) {
-      for (let i = 0; i < BRANCH_ARROW_POOL; i++) {
-        branchSlotOpacity[i] = Math.max(0, branchSlotOpacity[i]! - 0.06);
-        if (branchSlotOpacity[i]! < 0.04) {
-          branchArrows[i]!.visible = false;
-          branchSlotOpacity[i] = 0;
-        } else {
-          const a = branchArrows[i]!;
-          a.visible = true;
-          const lm = a.line.material;
-          if (lm instanceof THREE.LineBasicMaterial) lm.opacity = branchSlotOpacity[i]!;
-          const cm = a.cone.material;
-          if (cm instanceof THREE.MeshBasicMaterial) cm.opacity = branchSlotOpacity[i]!;
-        }
-      }
-      return;
-    }
-
-    // Collapse loop limbs to one front; drop junction / tip-hold clutter
-    const chosen = new Map<string, ActiveFront>();
-    for (const f of fronts) {
-      if (!pathwayVectorVisible(f)) continue;
-      const key = pathwayVectorSlotKey(f);
-      const prev = chosen.get(key);
-      if (!prev) {
-        chosen.set(key, f);
-        continue;
-      }
-      // Prefer actively mid-tract; never drop an unfinished limb for a newer one
-      // on a different slot (slots are already per-limb / per-curve).
-      const score = (f: ActiveFront) => {
-        const p = Math.min(1, Math.max(0, f.progress));
-        const mid = 1 - Math.abs(p - 0.5) * 2;
-        // Prefer the one further along so handoffs don't reset to the proximal end
-        return (f.tipHold ? 1 : 2) + mid + p;
-      };
-      if (score(f) >= score(prev)) chosen.set(key, f);
-    }
-
-    const liveKeys = new Set<string>();
-    for (const [key, f] of chosen) {
-      liveKeys.add(key);
-      let pool = branchSlotToPool.get(key);
-      if (pool == null) {
-        pool = branchPoolFree.pop();
-        if (pool == null) continue;
-        branchSlotToPool.set(key, pool);
-      }
-      let dir = new THREE.Vector3(...f.dir);
-      if (dir.lengthSq() < 1e-8) continue;
-      dir.normalize();
-      const frontPos = new THREE.Vector3(...f.pos);
-      // His/AV pathway vectors: never point up across the fibrous AV plane
-      if (f.id === "his" || f.id === "av") {
-        clampDirToAvPlane(frontPos, dir, true);
-        if (frontPos.y > AV_JUNCTION.planeY + 0.02 && dir.y > 0) {
-          dir.y = 0;
-          if (dir.lengthSq() < 1e-10) dir.set(0, -1, 0);
-          else dir.normalize();
-        }
-      }
-
-      const p = Math.min(1, Math.max(0, f.progress));
-      // Soft ends only for terminal tip arrival; mid-tract stays full
-      const envelope = isTerminalSegment(f.id)
-        ? p < 0.12
-          ? 0.55 + 0.45 * (p / 0.12)
-          : 1
-        : p < 0.12
-          ? 0.55 + 0.45 * (p / 0.12)
-          : p > 0.85
-            ? Math.max(0.35, (1 - p) / 0.15)
-            : 1;
-      const targetOp = 0.55 + 0.4 * envelope;
-      const wasDim = (branchSlotOpacity[pool] ?? 0) < 0.1;
-      // Slow approach so overlapping AFib wavelets don't flash
-      branchSlotOpacity[pool] = Math.min(1, (branchSlotOpacity[pool] ?? 0) * 0.78 + targetOp * 0.22);
-
-      const len = (0.26 + 0.26 * envelope) * (0.75 + 0.35 * opts.mag);
-      const arrow = branchArrows[pool]!;
-      // Hide His/AV branch tips that sit above the AV plane pointing/straying atrially
-      if (
-        (f.id === "his" || f.id === "av") &&
-        frontPos.y > AV_JUNCTION.planeY + 0.02
-      ) {
-        arrow.visible = false;
-        continue;
-      }
-      arrow.visible = true;
-      // Flutter: harder lerp so CTI limb handoffs read continuous; AVNRT limbs have own slots
-      const lerpT = f.id === "flutter" ? 0.55 : wasDim ? 1 : 0.38;
-      if (wasDim || lerpT >= 1) arrow.position.copy(frontPos);
-      else arrow.position.lerp(frontPos, lerpT);
-      arrow.setDirection(dir);
-      arrow.setLength(len, len * 0.32, len * 0.2);
-      arrow.setColor(f.color);
-      const lm = arrow.line.material;
-      if (lm instanceof THREE.LineBasicMaterial) lm.opacity = branchSlotOpacity[pool]!;
-      const cm = arrow.cone.material;
-      if (cm instanceof THREE.MeshBasicMaterial) cm.opacity = branchSlotOpacity[pool]!;
-    }
-
-    // Soft-fade slots whose fronts ended (no hard pop-off)
-    for (const [key, pool] of [...branchSlotToPool.entries()]) {
-      if (liveKeys.has(key)) continue;
-      branchSlotOpacity[pool] = Math.max(0, branchSlotOpacity[pool]! - 0.035);
-      const arrow = branchArrows[pool]!;
-      if (branchSlotOpacity[pool]! < 0.05) {
-        arrow.visible = false;
-        branchSlotOpacity[pool] = 0;
-        branchSlotToPool.delete(key);
-        branchPoolFree.push(pool);
-      } else {
-        arrow.visible = true;
-        const lm = arrow.line.material;
-        if (lm instanceof THREE.LineBasicMaterial) lm.opacity = branchSlotOpacity[pool]!;
-        const cm = arrow.cone.material;
-        if (cm instanceof THREE.MeshBasicMaterial) cm.opacity = branchSlotOpacity[pool]!;
-      }
-    }
-  }
-
   function updatePhysiologic(opts: {
     mark: CycleMark;
     active: SegmentId[];
@@ -1632,7 +2118,14 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
     const liveGroups = new Set(groupsForMark(opts.mark));
     for (const b of branches) {
       if (lesions.has(b.id)) continue;
-      const win = effectiveImpulseWindow(b, branches, lesions, b.curveIndex);
+      const win = effectiveImpulseWindow(
+        b,
+        branches,
+        lesions,
+        b.curveIndex,
+        undefined,
+        curveLayout,
+      );
       if (!win) continue;
       // Grace past t1 so handoffs don't drop liveSegments and kill the field
       const hold =
@@ -1732,7 +2225,7 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
       // Orthodromic reverse: purple climbs with the front (mitral groove → atrium)
       if (f.reverse) return f.progress > 0.22;
       // Antidromic atrial corridor / valve-plane return
-      return f.pos.y >= AV_JUNCTION.planeY - 0.18;
+      return avSideAt(f.pos) <= 0.18;
     });
     let kentAtrialProgress = 0;
     for (const f of kentAtrialFronts) {
@@ -1745,7 +2238,7 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
     for (const b of branches) {
       if (b.id !== "accessory" && b.id !== "accessoryR") continue;
       if (!b.reverse && !(opts.finding.startsWith("avrtAnti") && b.t0 >= 0.55)) continue;
-      const win = effectiveImpulseWindow(b, branches, lesions, b.curveIndex);
+      const win = effectiveImpulseWindow(b, branches, lesions, b.curveIndex, undefined, curveLayout);
       if (!win) continue;
       const hold = 0.22;
       if (t < win.t0 + 0.08 * (win.t1 - win.t0) || t > win.t1 + hold) continue;
@@ -1765,7 +2258,9 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
 
     const kentSide = avrtKentSide(opts.finding);
     const kentAtrialOrigin = kentSide
-      ? new THREE.Vector3(...KENT_ATRIAL_INSERT[kentSide])
+      ? anat
+        ? kentInsertAnat[kentSide === "left" ? 0 : 1]!
+        : new THREE.Vector3(...KENT_ATRIAL_INSERT[kentSide])
       : null;
     const kentPurpleId: SegmentId =
       kentSide === "right" ? "accessoryR" : "accessory";
@@ -1790,7 +2285,7 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
       let bestWin: { t0: number; t1: number } | null = null;
       let bestScore = -Infinity;
       for (const b of list) {
-        const win = effectiveImpulseWindow(b, branches, lesions, b.curveIndex);
+        const win = effectiveImpulseWindow(b, branches, lesions, b.curveIndex, undefined, curveLayout);
         if (!win) continue;
         let score: number;
         if (t >= win.t0 && t <= win.t1) score = 3000 + win.t0;
@@ -1822,7 +2317,7 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
       let t0 = Infinity;
       let t1 = -Infinity;
       for (const b of use) {
-        const win = effectiveImpulseWindow(b, branches, lesions, b.curveIndex);
+        const win = effectiveImpulseWindow(b, branches, lesions, b.curveIndex, undefined, curveLayout);
         if (!win) continue;
         t0 = Math.min(t0, win.t0);
         t1 = Math.max(t1, win.t1);
@@ -1849,8 +2344,6 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
      * Reentry limbs still traveling: don't force mid-circuit grey wipe.
      */
     const allowLocalRepol = !reentryLive;
-    const mag = ekgMagnitude(opts.leads);
-
     const foci = normalizeFoci(opts.ectopyFocus);
     const preEx = opts.preExcitation ?? null;
     const preExPos = preEx ? new THREE.Vector3(...preEx.pos) : null;
@@ -1873,15 +2366,19 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
       tissue: "atrial" | "ventricular";
       capture: "myocardium" | "conduction";
       since: number;
+      fireSince: number;
       waveActive: boolean;
       firing: boolean;
+      /** Clicked stimulate site: its wave keeps the stim color */
+      stim: boolean;
       distances: Float32Array;
     };
     const liveFoci: LiveFocus[] = foci.map((f) => {
       const since = fieldAge(t, f.t0 ?? 0.22, longCycle);
+      const fireSince = f.fireT0 != null ? fieldAge(t, f.fireT0, longCycle) : since;
       const waveDur = f.waveDur ?? (opts.finding === "pvc" ? 0.38 : 0.55);
       const fireDur = f.fireDur ?? 0.14;
-      const pos = new THREE.Vector3(...f.pos);
+      const pos = anat ? anatomicFocusPos(f) : new THREE.Vector3(...f.pos);
       return {
         pos,
         color: f.color ?? 0xff8844,
@@ -1892,8 +2389,10 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
         tissue: f.tissue ?? "ventricular",
         capture: f.capture ?? "myocardium",
         since,
+        fireSince,
         waveActive: since >= -0.02 && since <= waveDur,
-        firing: since >= -0.01 && since <= fireDur,
+        firing: fireSince >= 0 && fireSince <= fireDur,
+        stim: !!f.label?.startsWith("stim"),
         distances: distancesFromFocus(pos),
       };
     });
@@ -1904,46 +2403,39 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
       const f = liveFoci[0]!;
       const phase = ((t % AFIB_PV_PERIOD) + AFIB_PV_PERIOD) % AFIB_PV_PERIOD;
       f.since = phase;
+      f.fireSince = phase;
       f.t0 = t - phase;
       f.waveActive = true; // f-waves never idle
       f.firing = phase <= f.fireDur;
       f.speed = 0.4;
       f.waveDur = 0.55;
     }
+    /** One fibrillatory cycle (coarse ~300/min, fine ~460/min) as a fraction of the strip. */
+    const vfPeriod = (opts.finding === "vfFine" ? 0.13 : 0.2) / cycleSec;
     if (isVf) {
-      const period = opts.finding === "vfFine" ? 0.075 : 0.14;
+      const period = vfPeriod;
       for (let i = 0; i < liveFoci.length; i++) {
         const f = liveFoci[i]!;
         const phase = ((t - i * period * 0.37) % period + period) % period;
         f.since = phase;
+        f.fireSince = phase;
         f.t0 = t - phase;
         f.waveActive = true;
         f.firing = phase < period * 0.28;
         f.waveDur = period * 1.35;
       }
     }
+    const stimLive = liveFoci.some((f) => f.stim);
     const hasActiveAtrialFocus = liveFoci.some(
       (f) => f.waveActive && f.tissue === "atrial",
     );
 
-    // Pathway conduction arrows (incl. red His) only with Vectors — not Field alone
-    pathwayGroup.visible = meanGroup.visible;
-    if (meanGroup.visible) {
-      updateBranchArrows(opts.fronts ?? [], {
-        mark: opts.mark,
-        finding: opts.finding,
-        mag,
-      });
-    } else {
-      for (const a of branchArrows) a.visible = false;
-    }
-
     // Show insulator whenever field is on
-    insulator.visible = fieldGroup.visible;
+    insulator.visible = !anat && fieldGroup.visible;
     const prHisCorridor =
       opts.mark === "PR" &&
       (liveSegments.has("av") || liveSegments.has("his") || opts.active.includes("his"));
-    hisGap.visible = fieldGroup.visible;
+    hisGap.visible = !anat && fieldGroup.visible;
     if (hisGap.material instanceof THREE.MeshBasicMaterial) {
       hisGap.material.opacity = prHisCorridor
         ? 0.48 + 0.32 * Math.sin(t * Math.PI * 2 * 2.8)
@@ -1966,20 +2458,25 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
 
       const raw = preExLive && preExPos && i === 0 ? preExPos : focus!.pos;
       const rawArr: [number, number, number] = [raw.x, raw.y, raw.z];
-      const septalFocus =
-        inSeptum(rawArr) || ellipsoidNorm2(rawArr) < FIELD_ELLIPSOID.innerLimit * 1.12;
       let fp: THREE.Vector3;
       let n: THREE.Vector3;
-      if (septalFocus) {
-        const { n: planeN } = septumCoords(rawArr);
-        const face: -1 | 1 = planeN >= 0 ? 1 : -1;
-        fp = new THREE.Vector3(...projectOntoSeptum(rawArr, face));
-        n = SEPTUM_WALL.normal.clone().multiplyScalar(face);
-        fp.addScaledVector(n, 0.02);
+      if (anat) {
+        fp = raw.clone();
+        n = nearestSampleOutward(fp);
       } else {
-        fp = new THREE.Vector3(...projectOntoMyocardialShell(rawArr));
-        n = ellipsoidNormal(fp);
-        fp.addScaledVector(n, 0.028);
+        const septalFocus =
+          inSeptum(rawArr) || ellipsoidNorm2(rawArr) < FIELD_ELLIPSOID.innerLimit * 1.12;
+        if (septalFocus) {
+          const { n: planeN } = septumCoords(rawArr);
+          const face: -1 | 1 = planeN >= 0 ? 1 : -1;
+          fp = new THREE.Vector3(...projectOntoSeptum(rawArr, face));
+          n = SEPTUM_WALL.normal.clone().multiplyScalar(face);
+          fp.addScaledVector(n, 0.02);
+        } else {
+          fp = new THREE.Vector3(...projectOntoMyocardialShell(rawArr));
+          n = ellipsoidNormal(fp);
+          fp.addScaledVector(n, 0.028);
+        }
       }
       const fc = preExLive && i === 0 ? preExColor : focus!.color;
       marker.position.copy(fp);
@@ -1993,7 +2490,7 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
         preExLive && i === 0
           ? Math.max(0, 1 - Math.abs(t - preExT0) / 0.12)
           : focus!.firing
-            ? Math.sin(Math.min(1, Math.max(0, focus!.since) / Math.max(1e-4, focus!.fireDur)) * Math.PI)
+            ? fireEnvelope(focus!.fireSince / Math.max(1e-4, focus!.fireDur))
             : 0;
       const idle = 0.92 + 0.06 * Math.sin(t * Math.PI * 4 + i);
       marker.scale.setScalar(idle + 1.35 * fire);
@@ -2001,12 +2498,6 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
       (marker.material as THREE.MeshBasicMaterial).opacity = 0.55 + 0.4 * fire;
       (ring.material as THREE.MeshBasicMaterial).opacity = 0.4 + 0.45 * fire;
     }
-
-    tmpSum.set(0, 0, 0);
-    tmpOrigin.set(0, 0, 0);
-    let nActive = 0;
-    let nMyo = 0;
-    let nOrigin = 0;
 
     // —— Activation map seeds along conduction (ventricular HPS) ——
     // Blocked tracts never seed. Complete BBB: only distal free-wall Purkinje of the
@@ -2046,11 +2537,86 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
       else scheduledCurve.add(`${branch.id}:${branch.curveIndex}`);
     }
 
+    // Anatomic: every ventricular conduction sample seeds the muscle at the moment
+    // the impulse passes it, so the field travels with the wave instead of
+    // lighting after the branches have finished.
+    // Intact conduction: the muscle fills at its own speed in seconds from where the
+    // distal beads actually are — never squeezed onto the strip's QRS window, which
+    // ran ahead of the beads whenever the PR or HPS was slower than the trace.
+    const branchTimedConducted =
+      anat &&
+      [...lesions].every((id) => HPS_IDS.has(id) && id !== "his") &&
+      !(leftComplete && rightComplete) &&
+      !ventricularPaced &&
+      !isVf &&
+      !preExLive &&
+      !liveFoci.some((f) => f.waveActive && f.tissue === "ventricular");
+    /** Ectopic / escape ventricular beat: the muscle fills from the focus alone. */
+    const focusMapVent =
+      anat && (opts.finding === "pvc" || opts.finding === "av3")
+        ? liveFoci.find((f) => f.waveActive && f.tissue === "ventricular") ?? null
+        : null;
+    if (anat) {
+      const hpsIds = new Set<SegmentId>(["his", "rbb", "lbb", "lbba", "lbbp", "purkinjeL", "purkinjeR"]);
+      for (let pi = 0; pi < probes.length; pi++) {
+        const pr = probes[pi]!;
+        const id = pr.segmentId;
+        if (!hpsIds.has(id)) continue;
+        if (
+          ventricularPaced ||
+          focusMapVent ||
+          opts.finding === "av3" ||
+          opts.finding === "vfCoarse" ||
+          opts.finding === "vfFine" ||
+          opts.finding === "vt" ||
+          opts.finding === "vtMonoLbbb" ||
+          opts.finding === "vtMonoRbbb" ||
+          opts.finding === "vtPoly" ||
+          opts.finding === "torsades"
+        ) {
+          continue;
+        }
+        if (lesions.has(id) || (leftComplete && rightComplete)) continue;
+        // The His and proximal bundles are insulated; muscle starts at the septal
+        // branch of the LBB and the distal tree.
+        // Fascicular block: the blocked wall is reached only through the intact fascicle.
+        if (
+          branchTimedConducted &&
+          (id === "his" ||
+            (id === "lbb" && (pr.pathU < 0.5 || lafOnly || lpfOnly)) ||
+            ((id === "lbba" || id === "lbbp") && (lafOnly || lpfOnly) && pr.pathU < 0.6) ||
+            (id === "rbb" && pr.pathU < 0.6))
+        ) {
+          continue;
+        }
+        if (id === "purkinjeL") {
+          const fan = curveLayout.lvFan(pr.curveIndex ?? 0);
+          if (lafOnly && fan === "laf") continue;
+          if (lpfOnly && fan === "lpf") continue;
+        }
+        const ci = pr.curveIndex ?? 0;
+        const sched = branches.find(
+          (br) => br.id === id && !br.reverse && (br.curveIndex == null || br.curveIndex === ci),
+        );
+        if (!sched) continue;
+        const win = effectiveImpulseWindow(sched, branches, lesions, ci, undefined, curveLayout);
+        if (!win) continue;
+        const span = Math.max(1e-4, win.t1 - win.t0);
+        mapSeeds.push({
+          pos: pr.pos,
+          t0: win.t0 + pr.pathU * span,
+          segmentId: id,
+          capture: "conduction",
+          color: pr.color,
+        });
+      }
+    }
+
     for (let pi = 0; pi < probes.length; pi++) {
       const pr = probes[pi]!;
       const id = pr.segmentId;
       const isPurk = id === "purkinjeL" || id === "purkinjeR";
-      if (!isPurk) continue;
+      if (anat || !isPurk) continue;
       if (
         ventricularPaced ||
         opts.finding === "av3" ||
@@ -2079,27 +2645,29 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
       // fire slightly after the tip so arrows trail in that branch's color.
       if (leftComplete) {
         // LBBB: only distal right Purkinje exits seed myocardial fill.
-        if (id !== "purkinjeR" || pr.pos[0]! > -0.28 || pr.pathU < 0.55) {
+        if (id !== "purkinjeR" || probeCx[pi]! > -0.28 || pr.pathU < 0.55) {
           continue;
         }
       } else if (rightComplete) {
         // RBBB: only intact left Purkinje exits seed myocardial fill.
         if (id !== "purkinjeL") continue;
-        if (lafOnly && PURKINJE_L_LAF_CURVES.has(ci)) continue;
-        if (lpfOnly && PURKINJE_L_LPF_CURVES.has(ci)) continue;
+        const fan = curveLayout.lvFan(ci);
+        if (lafOnly && fan === "laf") continue;
+        if (lpfOnly && fan === "lpf") continue;
         // Septal fascicle lives near midline — don't require free-wall x.
-        if (PURKINJE_L_SEPTAL_CURVES.has(ci)) {
+        if (fan === "septal") {
           if (pr.pathU < 0.22) continue;
-        } else if (pr.pos[0]! < 0.12 || pr.pathU < 0.28) {
+        } else if (probeCx[pi]! < 0.12 || pr.pathU < 0.28) {
           continue;
         }
       } else {
         // NSR / fascicular block: each intact Purkinje tree seeds after handoff.
         if (id === "purkinjeL") {
-          if (lafOnly && PURKINJE_L_LAF_CURVES.has(ci)) continue;
-          if (lpfOnly && PURKINJE_L_LPF_CURVES.has(ci)) continue;
+          const fan = curveLayout.lvFan(ci);
+          if (lafOnly && fan === "laf") continue;
+          if (lpfOnly && fan === "lpf") continue;
           if (pr.pathU < 0.22) continue;
-        } else if (pr.pathU < 0.25 || pr.pos[0]! > 0.02) {
+        } else if (pr.pathU < 0.25 || probeCx[pi]! > 0.02) {
           continue;
         }
       }
@@ -2155,15 +2723,36 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
     }
 
     // BBB: slower myocardial fill so the intact → blocked wavefront stays readable
-    const myoSpeed =
-      leftComplete || rightComplete ? 0.14 : lesions.size ? 0.09 : 0.01;
+    // Anatomic muscle must not outrun the conduction tree: a fast fill from the
+    // first septal seed would light the whole ventricle before the impulse arrived.
+    // VT / myocardial focus: never per-chamber sync — that made both walls start
+    // together like a fusion/capture beat instead of spreading from the focus.
+    const focusDrivenVent =
+      opts.finding === "vt" ||
+      opts.finding === "vtMonoLbbb" ||
+      opts.finding === "vtMonoRbbb" ||
+      opts.finding === "vtPoly" ||
+      opts.finding === "torsades" ||
+      opts.finding === "pvc" ||
+      opts.finding === "av3" ||
+      ventricularPaced;
+    const syncChambers = !leftComplete && !rightComplete && !focusDrivenVent;
+    const myoSpeed = branchTimedConducted
+      ? 0.05 / cycleSec
+      : leftComplete || rightComplete
+        ? 0.14
+        : lesions.size
+          ? 0.09
+          : anat
+            ? 0.32
+            : 0.01;
     const mapKey = `${activationSeedKey(
       mapSeeds,
       opts.lesionIds,
       myoSpeed,
       blockedChamber,
       blockedFascicle,
-    )}|${opts.finding}|${cycleSec.toFixed(3)}`;
+    )}|${opts.finding}|${cycleSec.toFixed(3)}|sync${syncChambers ? 1 : 0}`;
     let actMap = activationMapCache.get(mapKey);
     if (!actMap) {
       actMap = buildActivationMap({
@@ -2181,11 +2770,47 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
       // Complete BBB: keep global remap so the blocked chamber stays delayed.
       // Multi-beat / irregular (AFib, flutter, Wenckebach, …): keep absolute
       // branch-timed LATs — remapping onto a fixed NSR QRS kills every other beat.
-      const syncChambers = !leftComplete && !rightComplete;
+      if (
+        anat &&
+        findingUsesFixedQrsAlign(opts.finding) &&
+        !ventricularPaced &&
+        opts.finding !== "av3" &&
+        opts.finding !== "vfCoarse" &&
+        opts.finding !== "vfFine" &&
+        opts.finding !== "vt" &&
+        opts.finding !== "vtMonoLbbb" &&
+        opts.finding !== "vtMonoRbbb" &&
+        opts.finding !== "vtPoly" &&
+        opts.finding !== "torsades" &&
+        !branchTimedConducted
+      ) {
+        radiateFromConduction(actMap, samples, probes, branches, lesions, curveLayout, activationGraph, {
+          lafOnly,
+          lpfOnly,
+        });
+      }
       if (findingUsesFixedQrsAlign(opts.finding)) {
-        alignVentricularLatToQrs(actMap, opts.finding, sampleInputs, syncChambers, cycleSec);
+        // Both hearts: the wall sweep occupies the same QRS, and recovery the
+        // same T, as the deflection on the strip. Arrival order is preserved.
+        if (!branchTimedConducted) {
+          alignVentricularLatToQrs(actMap, opts.finding, sampleInputs, syncChambers, cycleSec);
+        }
         alignVentricularRecoveryToT(actMap, opts.finding, sampleInputs, syncChambers, cycleSec);
+        // A slow PR/HPS can put late Purkinje-fed muscle near the T window: keep a plateau.
+        const minPlateau = 0.1 * Math.min(1, NSR_PAPER_SEC / cycleSec);
+        for (let i = 0; i < actMap.samples.length; i++) {
+          const st = actMap.samples[i]!;
+          if (sampleInputs[i]?.tissue !== "ventricular" || st.lat >= 1e8) continue;
+          if (st.recovery < st.lat + minPlateau) {
+            st.recovery = st.lat + minPlateau;
+            st.apd = minPlateau;
+          }
+        }
       } else {
+        if (focusMapVent) {
+          const span = (opts.finding === "pvc" ? 0.16 : 0.14) / cycleSec;
+          alignFocusLatToWideQrs(actMap, sampleInputs, focusMapVent.t0, span);
+        }
         // Multi-beat strips: APD is authored in NSR cycle-fraction (~0.26 of 0.86 s).
         // Keep ~224 ms of plateau so T matches the strip instead of 0.26 of a 3 s loop.
         const paper = NSR_PAPER_SEC / cycleSec;
@@ -2208,53 +2833,60 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
       activationMapCache.set(mapKey, actMap);
     }
     lastQrsFrac = actMap.qrsFrac;
+    {
+      // Captured = depolarized and not yet recovered; ease toward it so tubes fade smoothly.
+      const sum = { left: 0, right: 0, laf: 0, lpf: 0 };
+      const cnt = { left: 0, right: 0, laf: 0, lpf: 0 };
+      if (blockedChamber || blockedFascicle) {
+        for (let i = 0; i < samples.length; i++) {
+          const s = samples[i]!;
+          if (s.tissue !== "ventricular") continue;
+          const st = actMap.samples[i]!;
+          const on = st.lat < 1e8 && t >= st.lat && t < st.recovery ? 1 : 0;
+          const c = s.canon;
+          const terr: (keyof typeof sum)[] = [];
+          if (blockedChamber === "left" && c.x > 0.04) terr.push("left");
+          if (blockedChamber === "right" && c.x < -0.04) terr.push("right");
+          if (blockedFascicle === "laf" && !s.septal && c.x > 0.12 && c.z > -0.05 && c.y > -1.08) terr.push("laf");
+          if (blockedFascicle === "lpf" && !s.septal && c.x > 0.1 && c.z < -0.12 && c.y < -0.35) terr.push("lpf");
+          for (const k of terr) {
+            sum[k] += on;
+            cnt[k]++;
+          }
+        }
+      }
+      for (const k of ["left", "right", "laf", "lpf"] as const) {
+        const target = cnt[k] ? Math.min(1, (sum[k] / cnt[k]) * 1.25) : 0;
+        passiveEngage[k] += (target - passiveEngage[k]) * 0.25;
+      }
+    }
     const beatOnsets = findingUsesFixedQrsAlign(opts.finding)
       ? []
       : qrsBeatOnsets(branches);
     const beatLeadIn = 0.02 * Math.min(1, NSR_PAPER_SEC / cycleSec);
+    /** One atrial APD (~105 ms of paper) for every atrial sample. */
+    const atrialApd = 0.12 * Math.min(1, NSR_PAPER_SEC / cycleSec);
+    /** Ventricular plateau / recovery envelopes are NSR-paper cycle fractions. */
+    const ventPaperK = Math.min(1, NSR_PAPER_SEC / cycleSec);
 
-    // Impulse fronts drive the resultant whenever they are live — including retrograde
-    // atrial / Kent limbs that the EKG marks as ST or T (P-on-T). Pure myocardial
-    // recovery (no fronts) falls through to ± QRS axis below.
-    if (meanGroup.visible && !!opts.fronts?.length && opts.mark !== "TP") {
-      const fronts = opts.fronts!;
-      const hasReverse = fronts.some((f) => f.reverse);
-      for (const f of fronts) {
-        // Retrograde atrial echo should dominate the mean axis, but ventricular
-        // anterograde fronts must still finish — don't zero them the instant
-        // a reverse limb lights (physiologically both coexist).
-        if (
-          hasReverse &&
-          !f.reverse &&
-          (f.id === "sa" || f.id === "internodal" || f.id === "myocardiumA")
-        ) {
-          continue;
-        }
-        tmpOutward.set(f.dir[0]!, f.dir[1]!, f.dir[2]!);
-        if (tmpOutward.lengthSq() < 1e-8) continue;
-        tmpOutward.normalize();
-        const p = Math.min(1, Math.max(0, f.progress));
-        const envelope = p < 0.12 ? p / 0.12 : 1;
-        const retroBoost = f.reverse ? 1.35 : hasReverse ? 0.85 : 1;
-        const w = (0.35 + 0.65 * envelope) * frontMass(f.id) * retroBoost;
-        tmpSum.addScaledVector(tmpOutward, w);
-        tmpOrigin.x += f.pos[0]! * w;
-        tmpOrigin.y += f.pos[1]! * w;
-        tmpOrigin.z += f.pos[2]! * w;
-        nActive += w;
-        nOrigin += w;
-      }
-    }
+    // Resultant direction comes only from the strip leads (below). Field physics
+    // still runs when Field is on; it no longer steers the gold arrow.
+
+    let atrialMechSum = 0;
+    let atrialMechN = 0;
+    let ventMechSum = 0;
+    let ventMechN = 0;
 
     // Field arrows/balls are the expensive path — skip entirely when field is off.
-    // Mean arrow still updates from lead voltages (+ front sum above).
     if (!fieldGroup.visible) {
+      for (const b of blanketMeshes) b.mesh.visible = false;
       for (let si = 0; si < samples.length; si++) {
         const s = samples[si]!;
         if (s.arrow.visible) s.arrow.visible = false;
         if (s.ball.visible) s.ball.visible = false;
         s.glow = 0;
       }
+      applyMechDrive(opts, { atrial: 0, ventricular: 0 });
     } else for (let si = 0; si < samples.length; si++) {
       const s = samples[si]!;
       const mapSt = actMap.samples[si]!;
@@ -2282,21 +2914,21 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
       // depolarized yet. Isolated LAFB/LPFB: true septum is NOT blocked — the
       // septal Purkinje fiber remains intact whenever the main LBB is up.
       // Allow a short crest lead-in so the traveling front is visible as it arrives.
-      const septalSample = inSeptum(s.pos);
+      const septalSample = s.septal === true;
       const awaitingBlockFill =
         s.tissue === "ventricular" &&
-        ((blockedChamber === "left" && s.pos.x > 0.04) ||
-          (blockedChamber === "right" && s.pos.x < -0.04) ||
+        ((blockedChamber === "left" && s.canon.x > 0.04) ||
+          (blockedChamber === "right" && s.canon.x < -0.04) ||
           (blockedFascicle === "laf" &&
             !septalSample &&
-            s.pos.x > 0.12 &&
-            s.pos.z > -0.05 &&
-            s.pos.y > -1.08) ||
+            s.canon.x > 0.12 &&
+            s.canon.z > -0.05 &&
+            s.canon.y > -1.08) ||
           (blockedFascicle === "lpf" &&
             !septalSample &&
-            s.pos.x > 0.1 &&
-            s.pos.z < -0.12 &&
-            s.pos.y < -0.35));
+            s.canon.x > 0.1 &&
+            s.canon.z < -0.12 &&
+            s.canon.y < -0.35));
       if (awaitingBlockFill && mapSt.lat >= 1e8) {
         s.arrow.visible = false;
         s.ball.visible = false;
@@ -2316,17 +2948,17 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
       // septal Purkinje keep pathway timing when LBB itself is intact.
       const blockTerritory =
         lesions.has(s.nearestId) ||
-        (leftComplete && !rightComplete && s.pos.x > 0.02) ||
-        (rightComplete && !leftComplete && s.pos.x < -0.02) ||
+        (leftComplete && !rightComplete && s.canon.x > 0.02) ||
+        (rightComplete && !leftComplete && s.canon.x < -0.02) ||
         (lafOnly &&
           (s.nearestId === "lbba" ||
             (s.nearestId === "purkinjeL" &&
               !septalSample &&
-              s.pos.z > -0.08 &&
-              s.pos.x < 0.62))) ||
+              s.canon.z > -0.08 &&
+              s.canon.x < 0.62))) ||
         (lpfOnly &&
           (s.nearestId === "lbbp" ||
-            (s.nearestId === "purkinjeL" && !septalSample && s.pos.z < -0.15)));
+            (s.nearestId === "purkinjeL" && !septalSample && s.canon.z < -0.15)));
 
       let act =
         s.tissue === "atrial" || mapSt.lat >= 1e8 ? s.actTime : mapSt.lat;
@@ -2357,6 +2989,7 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
       let fromMyoFocus = false;
       let engagedTract = false;
       let focusColor: number | null = null;
+      let focusIsStim = false;
       let focusDir: THREE.Vector3 | null = null;
       let focusTissue: "atrial" | "ventricular" | null = null;
       let shellReached = false;
@@ -2365,13 +2998,14 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
       for (const focus of liveFoci) {
         // AFib f-waves continue through ST/T; other ectopy pauses on ventricular repol
         if (!focus.waveActive) continue;
-        if (isRepol && !(isAfib && focus.tissue === "atrial")) continue;
+        const onFocusMap = focus === focusMapVent && s.tissue === "ventricular" && mapSt.lat < 1e8;
+        if (isRepol && !(isAfib && focus.tissue === "atrial") && !onFocusMap) continue;
         const tissueOk = s.tissue === focus.tissue;
         if (!tissueOk) continue;
         // AV plane: atrial sources stay atrial unless AV-node corridor or accessory
         if (
           focus.tissue === "atrial" &&
-          !atrialSourceMayDriveSample(s.pos, s.tissue, s.nearestId, accessoryLive, avNodeLive)
+          !atrialSourceMayDriveSample(s, accessoryLive, avNodeLive, avPlane)
         ) {
           continue;
         }
@@ -2399,23 +3033,26 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
             fromMyoFocus = true;
             focusTissue = "atrial";
             focusColor = focus.color;
+            focusIsStim = focus.stim;
             focusLocalAge = bestAge;
             tmpOutward.copy(s.pos).sub(focus.pos);
             if (tmpOutward.lengthSq() > 1e-8) {
-              focusDir = projectOntoShellTangent(tmpOutward, s.pos);
-              if (!(accessoryLive && nearKentAvCross(s.pos, s.nearestId))) {
-                clampDirToAvPlane(s.pos, focusDir, true);
+              focusDir = projectSampleOntoWall(tmpOutward, s);
+              if (!(accessoryLive && s.kentCross)) {
+                clampAv(s.pos, focusDir, true);
               }
             }
           }
           continue;
         }
 
-        const fieldAct = focus.t0 + dFocus * focus.speed;
+        // Escape / PVC beats follow their QRS-squeezed map, not the slow shell.
+        const mapClock = onFocusMap;
+        const fieldAct = mapClock ? mapSt.lat : focus.t0 + dFocus * focus.speed;
         const radiusNow = Math.max(0, focus.since / Math.max(1e-4, focus.speed));
         // Soft shell edge so the wave expands smoothly then dissipates
         const softEdge = 0.12;
-        const reached = dFocus <= radiusNow + softEdge;
+        const reached = mapClock ? fieldAct <= t + 0.01 : dFocus <= radiusNow + softEdge;
         if (reached) shellReached = true;
         const tractReady =
           reached &&
@@ -2441,15 +3078,23 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
             fromMyoFocus = true;
             focusTissue = focus.tissue;
             focusColor = focus.color;
-            focusLocalAge = focus.since - dFocus * focus.speed;
-            // Travel direction = LAT gradient (wavefront), not starburst radial out
-            if (mapSt.depolDir.lengthSq() > 1e-10 && mapSt.lat < 1e8) {
+            focusIsStim = focus.stim;
+            focusLocalAge = mapClock ? t - fieldAct : focus.since - dFocus * focus.speed;
+            // VT leaves the ectopic focus and spreads through muscle. Other beats
+            // keep the activation-map direction when one exists.
+            const vtFocus =
+              opts.finding === "vt" ||
+              opts.finding === "vtMonoLbbb" ||
+              opts.finding === "vtMonoRbbb" ||
+              opts.finding === "vtPoly" ||
+              opts.finding === "torsades";
+            if (!vtFocus && mapSt.depolDir.lengthSq() > 1e-10 && mapSt.lat < 1e8) {
               focusDir = tmpFocusDir.copy(mapSt.depolDir);
-              projectOntoShellTangent(focusDir, s.pos);
+              projectSampleOntoWall(focusDir, s);
             } else {
               tmpOutward.copy(s.pos).sub(focus.pos);
               if (tmpOutward.lengthSq() > 1e-8) {
-                focusDir = projectOntoShellTangent(tmpOutward, s.pos);
+                focusDir = projectSampleOntoWall(tmpOutward, s);
               }
             }
           }
@@ -2458,7 +3103,10 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
       }
       // Antidromic pre-excitation: purple field traveling from Kent ventricular tip
       if (preExLive && preExPos && (s.tissue === "ventricular" || s.nearestId === "accessory" || s.nearestId === "accessoryR") && !isRepol) {
-        const dFocus = myocardialTravelDistance(preExPos, s.pos);
+        const dFocus =
+          layout === "anatomic"
+            ? preExPos.distanceTo(s.pos)
+            : myocardialTravelDistance(preExPos, s.pos);
         const fieldAct = preExT0 + dFocus * 0.58;
         // Thin traveling shell — not a long diffuse fill of random arrows
         if (
@@ -2474,11 +3122,11 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
           shellReached = true;
           if (mapSt.depolDir.lengthSq() > 1e-10 && mapSt.lat < 1e8) {
             focusDir = tmpFocusDir.copy(mapSt.depolDir);
-            projectOntoShellTangent(focusDir, s.pos);
+            projectSampleOntoWall(focusDir, s);
           } else {
             tmpOutward.copy(s.pos).sub(preExPos);
             if (tmpOutward.lengthSq() > 1e-8) {
-              focusDir = projectOntoShellTangent(tmpOutward, s.pos);
+              focusDir = projectSampleOntoWall(tmpOutward, s);
             }
           }
         }
@@ -2512,7 +3160,7 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
           s.tissue === "atrial" ||
           hisWaveLocal ||
           (((s.nearestId === "av" || s.nearestId === "his") || hisWaveLocal) &&
-            s.pos.y <= AV_JUNCTION.planeY + 0.01);
+            s.avSide >= -0.01);
       } else if (opts.mark === "QRS" || opts.mark === "ST" || opts.mark === "T") {
         chamberOk =
           s.tissue === "ventricular" ||
@@ -2533,7 +3181,7 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
           chamberOk = true;
         }
         // AVRT: show field crossing the fibrous plane along the Kent insertion
-        if (accessoryLive && nearKentAvCross(s.pos, s.nearestId)) chamberOk = true;
+        if (accessoryLive && s.kentCross) chamberOk = true;
         // Kent atrial phase: open the atrial shell so the field can propagate
         if (
           isAvrt &&
@@ -2562,7 +3210,7 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
           (s.nearestId === "avnrtSlow" ||
             s.nearestId === "avnrtFast" ||
             s.nearestId === "av" ||
-            nearHisPenetration(s.pos))
+            avNearHis(avPlane, s.pos))
         ) {
           chamberOk = true;
         }
@@ -2579,7 +3227,7 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
           (s.tissue === "atrial" ||
             s.nearestId === "accessory" ||
             s.nearestId === "accessoryR" ||
-            nearKentAvCross(s.pos, s.nearestId))
+            s.kentCross)
         ) {
           chamberOk = true;
         }
@@ -2603,7 +3251,7 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
         (s.tissue === "atrial" ||
           s.nearestId === "accessory" ||
           s.nearestId === "accessoryR" ||
-          nearKentAvCross(s.pos, s.nearestId) ||
+          s.kentCross ||
           (opts.finding.startsWith("avrtAnti") && s.tissue === "ventricular"))
       ) {
         chamberOk = true;
@@ -2627,13 +3275,7 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
       ) {
         // PAC / AFib / atrial pace — AV-plane rule. Never let an atrial focus
         // darken the ventricles while the EKG is in QRS/ST/T.
-        chamberOk = atrialSourceMayDriveSample(
-          s.pos,
-          s.tissue,
-          s.nearestId,
-          accessoryLive,
-          avNodeLive,
-        );
+        chamberOk = atrialSourceMayDriveSample(s, accessoryLive, avNodeLive, avPlane);
       } else if (!isAvrt && fromMyoFocus) {
         chamberOk = s.tissue === "ventricular" || s.nearestId === "accessory" || s.nearestId === "accessoryR";
       }
@@ -2642,10 +3284,10 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
       // Magnitude / direction = vector sum; color = discrete dominant source.
       // As each activity fades, magnitude decays smoothly (no hard cut-off).
       const blockSideSample =
-        (blockedChamber === "left" && s.pos.x > 0.04) ||
-        (blockedChamber === "right" && s.pos.x < -0.04) ||
-        (blockedFascicle === "laf" && !inSeptum(s.pos) && s.pos.x > 0.12 && s.pos.z > -0.05) ||
-        (blockedFascicle === "lpf" && !inSeptum(s.pos) && s.pos.x > 0.1 && s.pos.z < -0.12);
+        (blockedChamber === "left" && s.canon.x > 0.04) ||
+        (blockedChamber === "right" && s.canon.x < -0.04) ||
+        (blockedFascicle === "laf" && !septalSample && s.canon.x > 0.12 && s.canon.z > -0.05) ||
+        (blockedFascicle === "lpf" && !septalSample && s.canon.x > 0.1 && s.canon.z < -0.12);
 
       // Ventricular: use map LAT + remapped recovery so L/R grey crest together on T.
       // Free-wall myocardium with no map LAT must stay unactivated (no pathway fallback
@@ -2666,9 +3308,12 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
                 : act;
       const apdLocal =
         mapSt && mapSt.apd > 0
-          ? mapSt.apd
+          ? // Keep atrial APD short, but not so short the field snaps off mid-PR.
+            s.tissue === "atrial"
+              ? Math.min(Math.max(mapSt.apd, 0.1), 0.14)
+              : mapSt.apd
           : s.tissue === "atrial"
-            ? 0.16
+            ? 0.12
             : 0.27;
       let recovery =
         s.tissue === "ventricular"
@@ -2678,18 +3323,61 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
           : lat < 1e8
             ? lat + apdLocal
             : act + apdLocal;
-      if (s.tissue === "ventricular" && beatOnsets.length > 1 && !fromMyoFocus) {
+      if (s.tissue === "ventricular" && beatOnsets.length > 1 && !fromMyoFocus && !focusMapVent) {
         const shifted = reanchorToBeat(lat, recovery, t, beatOnsets, beatLeadIn);
         lat = shifted.lat;
         recovery = shifted.recovery;
       }
-      const apdSpan = Math.max(0.06, recovery - (lat < 1e8 ? lat : act));
+      // Atria recover in the order they depolarized: lock each sample's activation
+      // time when it fires and recover one uniform APD later. The live act source
+      // switches between tracts mid-beat, which scattered the grey.
+      if (s.tissue === "atrial" && !isAfib && !isFlutter) {
+        // Tissue nearest a tract this rhythm never uses (e.g. the flutter loop in
+        // sinus) has no pathway clock — it activates from already-fired neighbours.
+        // Paced atrium: only the lead's capture wave starts the clock; the rest
+        // activates outward from captured neighbours.
+        const ownClock =
+          isPaced && hasActiveAtrialFocus
+            ? fromMyoFocus
+            : fromMyoFocus || !!lmLive || bySeg.has(s.nearestId);
+        let candidate = ownClock && lat < 1e8 ? lat : Number.POSITIVE_INFINITY;
+        let candidateColor = s.nearestColor;
+        if (!ownClock) {
+          const nb = activationGraph.neighbors[si]!;
+          const nd = activationGraph.dists[si]!;
+          for (let k = 0; k < nb.length; k++) {
+            const o = samples[nb[k]!]!;
+            if (o.tissue !== "atrial" || !Number.isFinite(o.atrialLatch)) continue;
+            const c = o.atrialLatch + (nd[k]! * ATRIAL_MYO_SEC_PER_UNIT) / cycleSec;
+            if (c < candidate) {
+              candidate = c;
+              candidateColor = o.atrialColor;
+            }
+          }
+        }
+        const latched = s.atrialLatch;
+        if (Number.isFinite(latched) && t < latched - 0.002) s.atrialLatch = Number.NaN;
+        const held = s.atrialLatch;
+        const newBeat =
+          !Number.isFinite(held) || (candidate > held + atrialApd + 0.03 && t >= candidate);
+        if (newBeat && t >= candidate) {
+          s.atrialLatch = candidate;
+          s.atrialColor = candidateColor;
+        }
+        if (Number.isFinite(s.atrialLatch)) {
+          lat = s.atrialLatch;
+          recovery = lat + atrialApd;
+        } else if (!ownClock) {
+          lat = 1e9;
+          recovery = 1e9;
+        } else if (lat < 1e8) {
+          recovery = lat + atrialApd;
+        }
+      }
       let depolAge = fieldAge(t, lat < 1e8 ? lat : act, longCycle);
       const delayedAge = depolAge - arrowDelayFrac;
-      const depolarized = lat < 1e8 && t >= lat - 0.01 && t < recovery;
-      const ballIntensity = depolarized
-        ? Math.min(1, Math.max(0, 1 - Math.max(0, t - lat) / apdSpan))
-        : 0;
+      const tissueColor =
+        s.tissue === "atrial" && !isAfib && !isFlutter ? s.atrialColor : s.nearestColor;
 
       tmpFieldAcc.set(0, 0, 0);
       let totalW = 0;
@@ -2697,7 +3385,7 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
       let bestColor =
         s.tissue === "ventricular" && mapSt.lat < 1e8 && mapSt.originColor
           ? mapSt.originColor
-          : s.nearestColor;
+          : tissueColor;
       let frontIntensity = 0;
       let pathDrive = 0;
       let pvcDrive = 0;
@@ -2713,8 +3401,12 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
         delayedAge > 0 &&
         recovery > lat + 0.04;
       const localRepol =
-        allowLocalRepol && hasDepolarized && repolAgeLocal > -0.04
-          ? recoveryEnvelope(repolAgeLocal)
+        allowLocalRepol &&
+        hasDepolarized &&
+        repolAgeLocal > (s.tissue === "atrial" ? -0.035 : -0.04)
+          ? s.tissue === "atrial"
+            ? atrialRecoveryEnvelope(repolAgeLocal)
+            : recoveryEnvelope(repolAgeLocal / ventPaperK)
           : 0;
       // Soft crossfade — depol / plateau linger while recovery rises (no hard cut)
       const depolMute = localRepol > 0.02 ? Math.max(0, 1 - localRepol * 0.85) : 1;
@@ -2740,15 +3432,15 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
       // deep free-wall still waits on myocardial LAT (blockSideSample deep).
       const allowBlockSideFronts =
         blockSideSample &&
-        ((blockedChamber === "left" && s.pos.x < 0.32) ||
-          (blockedChamber === "right" && s.pos.x > -0.32) ||
+        ((blockedChamber === "left" && s.canon.x < 0.32) ||
+          (blockedChamber === "right" && s.canon.x > -0.32) ||
           blockedFascicle != null);
       if (chamberOk && fieldFronts.length && (!blockSideSample || allowBlockSideFronts)) {
         const wantAtrial = s.tissue === "atrial";
         // AFib: PV pink wavefront owns the atrial field — don't let internodal yellow drown it
         const muteAtrialPath = isAfib && wantAtrial && fromMyoFocus;
         // AVRT: mute sinus / Bachmann — Kent fronts own the retrograde atrium
-        const muteBachmann = isAvrt && accessoryLive && (wantAtrial || nearKentAvCross(s.pos, s.nearestId));
+        const muteBachmann = isAvrt && accessoryLive && (wantAtrial || s.kentCross);
         for (const f of fieldFronts) {
           const frontIsAtrial = f.atrial || isAtrialFrontId(f.id);
           const isAccessoryFront = f.id === "accessory" || f.id === "accessoryR";
@@ -2758,7 +3450,7 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
           // Atrial fronts never paint ventricle except AV-node corridor / accessory
           if (frontIsAtrial) {
             if (
-              !atrialSourceMayDriveSample(s.pos, s.tissue, s.nearestId, accessoryLive, avNodeLive)
+              !atrialSourceMayDriveSample(s, accessoryLive, avNodeLive, avPlane)
             ) {
               continue;
             }
@@ -2771,7 +3463,7 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
             f.id !== "his" &&
             f.id !== "av" &&
             !isAccessoryFront &&
-            !(accessoryLive && nearKentAvCross(s.pos, s.nearestId))
+            !(accessoryLive && s.kentCross)
           ) {
             continue;
           }
@@ -2783,7 +3475,7 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
           const accIntoAtrium = isAccessoryFront && wantAtrial && (accReverse || kentAtrialEngage);
           const onKentCorridor =
             isAccessoryFront &&
-            (nearKentAvCross(s.pos, s.nearestId) ||
+            (s.kentCross ||
               s.nearestId === "accessory" ||
               s.nearestId === "accessoryR");
           // AVRT: wide purple wake along the whole Kent tube (not a thin tip speck)
@@ -2818,27 +3510,28 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
           // recruitment may still show on the conduction anatomy, but must not
           // repaint the ventricular field blue/green after the paced QRS.
           if (ventricularPaced && !wantAtrial && (leftHps || rightHps)) continue;
+          // Tiny lead so the crest sits on the circle, not ahead of it.
           const lead = accIntoAtrium
-            ? 0.28
+            ? 0.16
             : wantAtrial
               ? flutterFront
-                ? 0.14
-                : 0.1
+                ? 0.08
+                : 0.055
               : isAccessoryFront
                 ? isAvrt
-                  ? 0.22
-                  : accReverse
-                    ? 0.14
-                    : 0.12
-                : leftHps || rightHps
                   ? 0.12
-                  : 0.08;
+                  : accReverse
+                    ? 0.08
+                    : 0.07
+                : leftHps || rightHps
+                  ? 0.06
+                  : 0.045;
           // Pathway droplet: corridor around the tip. Both HPS sides similar caliber;
           // chamber-locked so green/blue don't paint the opposite free wall early.
           if ((leftHps || rightHps) && !wantAtrial) {
             // Hard chamber lock — blue never paints LV free wall; green never paints RV
-            if (leftHps && s.pos.x < -0.05) continue;
-            if (rightHps && s.pos.x > -0.02) continue;
+            if (leftHps && s.canon.x < -0.05) continue;
+            if (rightHps && s.canon.x > -0.02) continue;
             // Never paint ahead of the tip along the tract
             if (along > 0.1) continue;
             // The moving conduction ball emits a local wave into nearby ventricular
@@ -2884,14 +3577,17 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
               ? Math.exp(-(along * along) / (2 * lead * lead * 0.55))
               : Math.exp(along / (wake * 0.55));
           const latW = Math.exp(-(latD * latD) / (2 * sigma * sigma));
+          // Radial bloom from the bead — the circle initiates the field.
+          const dist = Math.sqrt(along * along + latD * latD);
+          const emitR = Math.max(0.07, sigma * 1.15);
+          const radial = Math.exp(-(dist * dist) / (2 * emitR * emitR));
           const prog = 0.55 + 0.45 * Math.min(1, Math.max(0, f.progress));
           const sourceScale =
             leftHps || rightHps
-              ? 1.15
+              ? 1.35
               : frontMass(f.id) * hpsFieldBalance(f.id);
           const w =
-            alongW *
-            latW *
+            Math.max(alongW * latW, radial * 1.15) *
             prog *
             sourceScale *
             (flutterFront
@@ -2904,30 +3600,30 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
                     ? 1.45
                     : isAccessoryFront
                       ? 1.3
-                      : 1);
-          // Free-wall myocardium: pathway fronts are a weak local force — the LAT
-          // shell grid owns the organized resultant (avoids arrow soup).
+                      : 1.15);
+          // Near the fibre the ball owns the crest; free wall still gets a local bloom
+          // so the field reads as emitted by the circle, not a separate LAT sheet.
           const frontW =
             s.tissue === "ventricular" && !isAccessoryFront && s.pathDist > 0.09
-              ? w * (leftHps || rightHps ? 0.5 : 0.2)
+              ? w * (leftHps || rightHps ? 0.85 : 0.45) * (0.55 + 0.45 * radial)
               : w;
           frontIntensity = Math.max(frontIntensity, frontW);
           // AVRT: accessory fronts always paint Kent purple
           const frontColor = isAccessoryFront
             ? SEGMENT_FIELD_COLOR[f.id] ?? 0xc070ff
-            : chamberLockedFieldColor(s.pos, f.color, f.id, blockedChamber);
+            : chamberLockedFieldColor(s.canon, f.color, f.id, blockedChamber);
           // Prefer the traveling Kent tangent — don't lerp toward stale nearest-path noise
           tmpContribDir.copy(f.dir).lerp(s.dir, isAccessoryFront ? 0.04 : 0.18);
-          projectOntoShellTangent(tmpContribDir, s.pos);
+          projectSampleOntoWall(tmpContribDir, s);
           if (s.tissue === "ventricular" && !isAccessoryFront) {
-            biasVentricularApexward(tmpContribDir, s.pos);
-            projectOntoShellTangent(tmpContribDir, s.pos);
+            biasVentricularApexward(tmpContribDir, s, avPlane);
+            projectSampleOntoWall(tmpContribDir, s);
           }
           // Atrial front dirs cannot aim across the plane outside His gap / accessory
-          if (frontIsAtrial && !(accessoryLive && nearKentAvCross(s.pos, s.nearestId))) {
-            clampDirToAvPlane(s.pos, tmpContribDir, true);
+          if (frontIsAtrial && !(accessoryLive && s.kentCross)) {
+            clampAv(s.pos, tmpContribDir, true);
           }
-          if (accIntoAtrium) clampDirToAvPlane(s.pos, tmpContribDir, true);
+          if (accIntoAtrium) clampAv(s.pos, tmpContribDir, true);
           addContrib(frontW * depolMute, tmpContribDir, frontColor);
         }
       }
@@ -2937,12 +3633,14 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
       // explicit red emitter so the pre-bifurcation ventricular vector is visible.
       if (chamberOk && liveHisFront && hisWaveLocal && depolMute > 0.04) {
         const d = s.pos.distanceTo(liveHisFront.pos);
-        const reach = opts.mark === "PR" ? 0.36 : 0.28;
+        const reach = opts.mark === "PR" ? 0.32 : 0.26;
         const edge = Math.max(0, 1 - d / reach);
-        const gain = opts.mark === "PR" ? 1.75 : 1.3;
-        const w = edge * edge * gain * depolMute;
+        // Peak hard on the His ball so the red field reads as emitted by it.
+        const radial = Math.exp(-(d * d) / (2 * 0.1 * 0.1));
+        const gain = opts.mark === "PR" ? 2.0 : 1.55;
+        const w = Math.max(edge * edge, radial) * gain * depolMute;
         if (w > 0.012) {
-          setHisPropagationDir(tmpContribDir, s.pos, liveHisFront.pos);
+          setHisPropagationDir(tmpContribDir, s.pos, liveHisFront.pos, avPlane);
           addContrib(w, tmpContribDir, SEGMENT_FIELD_COLOR.his ?? 0xff5e6c);
           frontIntensity = Math.max(frontIntensity, w);
         }
@@ -2952,15 +3650,15 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
       const prHisHandoff =
         opts.mark === "PR" &&
         (liveSegments.has("av") || liveSegments.has("his") || opts.active.includes("his"));
-      if (chamberOk && prHisHandoff && nearHisPenetration(s.pos, AV_JUNCTION.hisGapR * 2.4) && depolMute > 0.04) {
+      if (chamberOk && prHisHandoff && avNearHis(avPlane, s.pos, avPlane.hisGapR * 2.4) && depolMute > 0.04) {
         const handoffT = Math.min(1, Math.max(0, (t - 0.17) / 0.055));
         if (handoffT > 0.02) {
-          const frontPos = liveHisFront?.pos ?? AV_JUNCTION.hisGap;
+          const frontPos = liveHisFront?.pos ?? avHisGap;
           const d = s.pos.distanceTo(frontPos);
           const edge = Math.max(0, 1 - d / 0.34);
           const w = edge * edge * (0.75 + 1.05 * handoffT) * depolMute;
           if (w > 0.01) {
-            setHisPropagationDir(tmpContribDir, s.pos, frontPos);
+            setHisPropagationDir(tmpContribDir, s.pos, frontPos, avPlane);
             const col =
               handoffT < 0.42
                 ? SEGMENT_FIELD_COLOR.av ?? 0xff7a4a
@@ -2980,7 +3678,7 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
           const tubeR = 0.2 + 0.16 * Math.min(1, f.progress);
           if (d > tubeR) continue;
           if (
-            !nearKentAvCross(s.pos, s.nearestId) &&
+            !s.kentCross &&
             s.nearestId !== "accessory" &&
             s.nearestId !== "accessoryR" &&
             d > tubeR * 0.65
@@ -2992,7 +3690,7 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
           if (w < 0.03) continue;
           tmpContribDir.copy(f.dir);
           if (tmpContribDir.lengthSq() < 1e-10) continue;
-          projectOntoShellTangent(tmpContribDir, s.pos);
+          projectSampleOntoWall(tmpContribDir, s);
           const col = SEGMENT_FIELD_COLOR[f.id] ?? 0xc070ff;
           addContrib(w, tmpContribDir, col);
           frontIntensity = Math.max(frontIntensity, w);
@@ -3027,15 +3725,75 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
         const w = bestShell * (0.55 + 1.15 * kentAtrialProgress) * frontMass(kentPurpleId);
         if (w > 0.02 && tmpOutward.lengthSq() > 1e-10) {
           tmpContribDir.copy(tmpOutward);
-          projectOntoShellTangent(tmpContribDir, s.pos);
-          clampDirToAvPlane(s.pos, tmpContribDir, true);
+          projectSampleOntoWall(tmpContribDir, s);
+          clampAv(s.pos, tmpContribDir, true);
           addContrib(w, tmpContribDir, kentPurpleHex);
           frontIntensity = Math.max(frontIntensity, w);
         }
       }
 
-      // 2) Myocardial activation wavefront — ripples out from conduction exits / foci
-      // along the LAT map (thin traveling ring; dark ahead of local LAT).
+      // Bead ↔ myocardium coupling: every live conduction circle emits a radial field
+      // into nearby wall (Purkinje–myocyte / tract–myocardium junction). This is the
+      // physiologic link — LAT alone must not paint a disconnected sheet.
+      let beadCoupling = 0;
+      if (chamberOk && fieldFronts.length && depolMute > 0.04) {
+        const wantAtrial = s.tissue === "atrial";
+        for (const f of fieldFronts) {
+          const frontIsAtrial = f.atrial || isAtrialFrontId(f.id);
+          const isAccessoryFront = f.id === "accessory" || f.id === "accessoryR";
+          if (frontIsAtrial) {
+            if (!atrialSourceMayDriveSample(s, accessoryLive, avNodeLive, avPlane)) continue;
+          } else if (wantAtrial && f.id !== "av" && f.id !== "his" && !isAccessoryFront) {
+            continue;
+          }
+          if (
+            wantAtrial !== frontIsAtrial &&
+            f.id !== "his" &&
+            f.id !== "av" &&
+            !isAccessoryFront &&
+            !(accessoryLive && s.kentCross)
+          ) {
+            continue;
+          }
+          if (ventricularPaced && !wantAtrial && (isLeftHpsId(f.id) || isRightHpsId(f.id))) continue;
+          if (isLeftHpsId(f.id) && s.canon.x < -0.05) continue;
+          if (isRightHpsId(f.id) && s.canon.x > -0.02) continue;
+          const d = s.pos.distanceTo(f.pos);
+          const R =
+            frontIsAtrial || f.id === "flutter"
+              ? 0.17
+              : isLeftHpsId(f.id) || isRightHpsId(f.id)
+                ? 0.22
+                : f.id === "his"
+                  ? 0.15
+                  : isAccessoryFront
+                    ? 0.2
+                    : 0.14;
+          const c = Math.exp(-(d * d) / (2 * R * R));
+          if (c < 0.02) continue;
+          if (c > beadCoupling) beadCoupling = c;
+          tmpContribDir.copy(s.pos).sub(f.pos);
+          if (tmpContribDir.lengthSq() < 1e-10) tmpContribDir.copy(f.dir);
+          else tmpContribDir.normalize();
+          projectSampleOntoWall(tmpContribDir, s);
+          if (s.tissue === "ventricular" && !isAccessoryFront) {
+            biasVentricularApexward(tmpContribDir, s, avPlane);
+            projectSampleOntoWall(tmpContribDir, s);
+          }
+          if (frontIsAtrial && !(accessoryLive && s.kentCross)) {
+            clampAv(s.pos, tmpContribDir, true);
+          }
+          const col = isAccessoryFront
+            ? SEGMENT_FIELD_COLOR[f.id] ?? 0xc070ff
+            : chamberLockedFieldColor(s.canon, f.color, f.id, blockedChamber);
+          const emit = c * (1.35 + 0.4 * Math.min(1, f.progress)) * depolMute;
+          addContrib(emit, tmpContribDir, col);
+          frontIntensity = Math.max(frontIntensity, emit);
+        }
+      }
+
+      // 2) Myocardial LAT wake — only behind activation, and only as residual once
+      // the conduction beads have seeded the wall (not a second independent crest).
       if (
         chamberOk &&
         depolMute > 0.04 &&
@@ -3060,29 +3818,40 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
         const fiber =
           mapSt.originSegmentId != null ? frontMass(mapSt.originSegmentId) : frontMass(s.nearestId);
         const sideBal = hpsFieldBalance(mapSt.originSegmentId ?? s.nearestId);
-        // Live pathway fronts (Kent / HPS balls) stay dominant on their corridor;
-        // myocardium carries the expanding shell elsewhere.
-        const myoScale =
-          isAvrt && frontIntensity > 0.18 ? 0.32 : frontIntensity > 0.35 ? 0.55 : 1;
+        // Live beads own the crest; LAT is a fading wake attached behind them.
+        const liveVentFronts = fieldFronts.some((f) => !f.atrial && !isAtrialFrontId(f.id));
+        const myoScale = liveVentFronts
+          ? frontIntensity > 0.1
+            ? 0.18
+            : delayedAge > 0.04
+              ? 0.32
+              : 0.06
+          : isAvrt && frontIntensity > 0.18
+            ? 0.32
+            : frontIntensity > 0.35
+              ? 0.55
+              : 1;
         const myoW = env * (blockTerritory ? 1.1 : 1) * fiber * sideBal * myoScale * depolMute;
         if (myoW > 0.015) {
           // Direction = LAT gradient toward later tissue (the traveling front itself)
           if (mapSt.depolDir.lengthSq() > 1e-10) tmpContribDir.copy(mapSt.depolDir);
           else tmpContribDir.copy(s.dir);
           if (tmpContribDir.lengthSq() > 1e-10) tmpContribDir.normalize();
-          projectOntoShellTangent(tmpContribDir, s.pos);
-          biasVentricularApexward(tmpContribDir, s.pos);
+          projectSampleOntoWall(tmpContribDir, s);
+          biasVentricularApexward(tmpContribDir, s, avPlane);
           // BBB teaching: gentle bias across the septum without remixing the front
-          if (leftComplete && !rightComplete && s.pos.x > -0.08) {
+          if (anat) {
+            /* LAT gradient already crosses the septum toward the blocked chamber */
+          } else if (leftComplete && !rightComplete && s.canon.x > -0.08) {
             tmpContribDir.x += 0.35;
             if (tmpContribDir.lengthSq() > 1e-10) tmpContribDir.normalize();
-          } else if (rightComplete && !leftComplete && s.pos.x < 0.08) {
+          } else if (rightComplete && !leftComplete && s.canon.x < 0.08) {
             tmpContribDir.x -= 0.35;
             if (tmpContribDir.lengthSq() > 1e-10) tmpContribDir.normalize();
           }
-          projectOntoShellTangent(tmpContribDir, s.pos);
+          projectSampleOntoWall(tmpContribDir, s);
           const originHex = chamberLockedFieldColor(
-            s.pos,
+            s.canon,
             mapSt.originColor || SEGMENT_FIELD_COLOR[mapSt.originSegmentId!] || s.nearestColor,
             mapSt.originSegmentId,
             blockedChamber,
@@ -3091,11 +3860,11 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
           // BBB: intact-side origin MUST paint the blocked chamber as it fills.
           const wrongChamberMyo =
             !blockedChamber &&
-            ((!inSeptum(s.pos) &&
-              s.pos.x > 0.1 &&
+            ((!septalSample &&
+              s.canon.x > 0.1 &&
               isRightHpsId(mapSt.originSegmentId)) ||
-              (!inSeptum(s.pos) &&
-                s.pos.x < -0.1 &&
+              (!septalSample &&
+                s.canon.x < -0.1 &&
                 isLeftHpsId(mapSt.originSegmentId)));
           if (!wrongChamberMyo) {
             addContrib(myoW, tmpContribDir, originHex);
@@ -3108,23 +3877,34 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
         const muteAtrialLat =
           (isAfib && fromMyoFocus) ||
           (isAvrt && (s.nearestId === "sa" || s.nearestId === "internodal"));
+        const liveAtrialFronts = fieldFronts.some(
+          (f) => f.atrial || isAtrialFrontId(f.id) || f.id === "av" || f.id === "accessory" || f.id === "accessoryR",
+        );
         if (
           !muteAtrialLat &&
-          atrialSourceMayDriveSample(s.pos, s.tissue, s.nearestId, accessoryLive, avNodeLive)
+          atrialSourceMayDriveSample(s, accessoryLive, avNodeLive, avPlane)
         ) {
           const env = activationWavefront(delayedAge, 0.048);
+          // With live atrial beads, LAT is wake only — crest stays on the circle.
+          const latScale = liveAtrialFronts
+            ? frontIntensity > 0.08
+              ? 0.2
+              : delayedAge > 0.03
+                ? 0.35
+                : 0.08
+            : 0.95;
           if (env > 0.015 && (groupOk || frontIntensity > 0.05)) {
             if (mapSt && mapSt.depolDir.lengthSq() > 1e-10) tmpContribDir.copy(mapSt.depolDir);
             else {
               tmpContribDir.copy(s.dir);
               if (lmLive?.reverse) tmpContribDir.negate();
             }
-            projectOntoShellTangent(tmpContribDir, s.pos);
-            if (!(accessoryLive && nearKentAvCross(s.pos, s.nearestId))) {
-              clampDirToAvPlane(s.pos, tmpContribDir, true);
+            projectSampleOntoWall(tmpContribDir, s);
+            if (!(accessoryLive && s.kentCross)) {
+              clampAv(s.pos, tmpContribDir, true);
             }
-            addContrib(env * 0.95 * frontMass(s.nearestId) * depolMute, tmpContribDir, s.nearestColor);
-            pathDrive = Math.max(pathDrive, env);
+            addContrib(env * latScale * frontMass(s.nearestId) * depolMute, tmpContribDir, tissueColor);
+            pathDrive = Math.max(pathDrive, env * latScale);
           }
         }
       }
@@ -3145,13 +3925,13 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
           (s.tissue === "ventricular" ? 0.22 : 0.14) * (0.45 + 0.55 * plateauFrac) * depolMute;
         if (mapSt.depolDir.lengthSq() > 1e-10) tmpContribDir.copy(mapSt.depolDir);
         else tmpContribDir.copy(s.dir);
-        projectOntoShellTangent(tmpContribDir, s.pos);
-        if (s.tissue === "ventricular") biasVentricularApexward(tmpContribDir, s.pos);
-        projectOntoShellTangent(tmpContribDir, s.pos);
+        projectSampleOntoWall(tmpContribDir, s);
+        if (s.tissue === "ventricular") biasVentricularApexward(tmpContribDir, s, avPlane);
+        projectSampleOntoWall(tmpContribDir, s);
         if (tmpContribDir.lengthSq() > 1e-10) tmpContribDir.normalize();
         const plateauColor = chamberLockedFieldColor(
-          s.pos,
-          mapSt.originColor || s.nearestColor,
+          s.canon,
+          s.tissue === "atrial" ? tissueColor : mapSt.originColor || s.nearestColor,
           mapSt.originSegmentId ?? s.nearestId,
           blockedChamber,
         );
@@ -3173,17 +3953,22 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
             base,
             s.dir,
             mapSt.originSegmentId ?? s.nearestId,
-            s.pos,
+            s,
+            avPlane,
           );
           if (tmpContribDir.lengthSq() < 1e-10) transmuralRepolDir(s.pos, tmpContribDir);
         } else {
           if (mapSt.repolDir.lengthSq() > 1e-10) tmpContribDir.copy(mapSt.repolDir);
           else if (mapSt.depolDir.lengthSq() > 1e-10) tmpContribDir.copy(mapSt.depolDir);
           else tmpContribDir.copy(s.dir);
-          projectOntoShellTangent(tmpContribDir, s.pos);
+          projectSampleOntoWall(tmpContribDir, s);
           if (tmpContribDir.lengthSq() > 1e-10) tmpContribDir.normalize();
         }
-        addContrib(localRepol * (s.tissue === "ventricular" ? 1.15 : 0.85), tmpContribDir, FIELD_REPOL_GREY);
+        addContrib(
+          localRepol * (s.tissue === "ventricular" ? 1.15 : 0.7),
+          tmpContribDir,
+          FIELD_REPOL_GREY,
+        );
         pathDrive = Math.max(pathDrive, localRepol);
       }
 
@@ -3212,7 +3997,7 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
             mapSt.lat < 1e8
           ) {
             tmpContribDir.copy(mapSt.depolDir);
-            projectOntoShellTangent(tmpContribDir, s.pos);
+            projectSampleOntoWall(tmpContribDir, s);
             addContrib(fw * (kentFocus ? 1.45 : 1.25), tmpContribDir, col);
           } else {
             addContrib(
@@ -3242,7 +4027,8 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
       if (anyEctopyWave && !shellReached && !fromMyoFocus && localRepol < 0.2) {
         const atrialWave = hasActiveAtrialFocus;
         if ((atrialWave && s.tissue === "atrial") || (!atrialWave && s.tissue === "ventricular")) {
-          if (frontIntensity < 0.14) {
+          // A paced atrium is captured from the lead tip, not from the SA-origin tracts.
+          if (frontIntensity < 0.14 || (isPaced && atrialWave)) {
             tmpFieldAcc.set(0, 0, 0);
             totalW = 0;
             bestW = 0;
@@ -3264,9 +4050,9 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
         opts.finding === "torsades" ||
         opts.finding === "vfCoarse" ||
         opts.finding === "vfFine";
-      const aboveAvPlane = s.pos.y > AV_JUNCTION.planeY + 0.005;
-      const belowAvPlane = s.pos.y < AV_JUNCTION.planeY - 0.01;
-      const inHisCorridor = nearHisPenetration(s.pos, AV_JUNCTION.hisGapR * 2.4);
+      const aboveAvPlane = s.avSide < -0.005;
+      const belowAvPlane = s.avSide > 0.01;
+      const inHisCorridor = avNearHis(avPlane, s.pos, avPlane.hisGapR * 2.4);
       const junctionBlocked =
         !allowAvCross &&
         aboveAvPlane &&
@@ -3295,8 +4081,9 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
       // (sideways ring). Basal ventricular field below that stays live.
       const basalRingBlocked =
         s.tissue === "ventricular" &&
-        !inSeptum(s.pos) &&
-        s.pos.y > AV_JUNCTION.planeY - 0.07 &&
+        !septalSample &&
+        s.avSide < 0.07 &&
+        s.avSide > -0.02 &&
         !inHisCorridor &&
         !hisWaveLocal;
       if (junctionBlocked || atrialLeakBlocked || basalRingBlocked) {
@@ -3321,7 +4108,7 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
       ) {
         const mag = tmpFieldAcc.length();
         tmpPathDir.copy(mapSt.depolDir);
-        projectOntoShellTangent(tmpPathDir, s.pos);
+        projectSampleOntoWall(tmpPathDir, s);
         if (mag > 1e-6) {
           tmpFieldAcc
             .normalize()
@@ -3349,38 +4136,122 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
         targetMag < 0.14
       ) {
         const plateauFrac = Math.max(0, 1 - delayedAge / apdSpanLocal);
-        targetMag = Math.max(
-          targetMag,
-          (s.tissue === "ventricular" ? 0.14 : 0.09) * (0.5 + 0.5 * plateauFrac),
-        );
+        // Ventricles stay quiet behind the crest so the moving front is the bright band.
+        const floor = s.tissue === "ventricular" ? 0.03 : 0.09;
+        targetMag = Math.max(targetMag, floor * (0.5 + 0.5 * plateauFrac));
       }
 
-      // Hard causal gate: broad myocardial wakes must not leave a ventricular
-      // arrow visible before local activation. A live conduction front is the
-      // exception: its tightly bounded wake is the wave emitted by the moving ball.
-      // The normal 20 ms post-depolarization lag remains for the myocardial shell.
-      const liveConductionWave = frontIntensity > 0.02;
+      // Fibrillation: each focus keeps re-emitting wavelets that roll across the
+      // ventricular wall, so patches light and recover out of step with each other.
+      if (isVf) {
+        let wave = 0;
+        if (s.tissue === "ventricular") {
+          for (let fi = 0; fi < liveFoci.length; fi++) {
+            const f = liveFoci[fi]!;
+            // Slightly different cycle lengths per wavelet keep the pattern from repeating.
+            const period = vfPeriod * (1 + 0.17 * fi);
+            const ph = (t - fi * vfPeriod * 0.37 - f.distances[si]! * period * 0.9) / period;
+            const u = ph - Math.floor(ph);
+            if (u < 0.45) wave = Math.max(wave, 1 - u / 0.45);
+          }
+        }
+        targetMag = (opts.finding === "vfFine" ? 0.34 : 0.62) * wave;
+      } else if (anat && isAfib && s.tissue === "atrial") {
+        // Atrial fibrillation radiates from the pulmonary-vein focus, not the internodal tracts.
+        if (fromMyoFocus && shellReached && focusDir) {
+          const age = focusLocalAge;
+          if (age < 0.02) targetMag = 0.95;
+          else if (age < 0.09) targetMag = 0.48;
+          else targetMag = 0.12;
+        } else targetMag = 0;
+      } else if (!isVf && lat < 1e8 && s.tissue === "ventricular") {
+        const age = fieldAge(t, lat, longCycle);
+        const recAge = recovery < 1e8 ? fieldAge(t, recovery, longCycle) : -1;
+        const cover = ventricularBlanket(age / ventPaperK, recAge / ventPaperK);
+        const liveVentFronts = fieldFronts.some((f) => !f.atrial && !isAtrialFrontId(f.id));
+        if (liveVentFronts) {
+          // Crest from the bead; cover is the plateau/T fade attached behind it.
+          const crest = Math.max(frontIntensity, beadCoupling * 1.25);
+          const wake =
+            delayedAge > 0
+              ? cover * (0.55 + 0.45 * Math.min(1, delayedAge / 0.08)) * (1 - Math.min(0.75, beadCoupling))
+              : 0;
+          targetMag = Math.max(crest, wake);
+          if (delayedAge < -0.004 && beadCoupling < 0.05 && frontIntensity < 0.05) {
+            targetMag *= 0.08;
+          }
+        } else {
+          // Beads gone — keep the plateau → T fade (do not snap off at end of QRS).
+          targetMag = cover;
+        }
+        // Grey recovery continues the fade instead of replacing it abruptly.
+        if (localRepol > 0.02) {
+          targetMag = Math.max(targetMag, localRepol * 0.85);
+        }
+      } else if (anat && !isVf && lat < 1e8 && s.tissue === "atrial") {
+        const age = fieldAge(t, lat, longCycle);
+        // Short APD, but ease out of the plateau so the atrium doesn't pop off.
+        const apd = Math.max(0.08, (recovery < 1e8 ? recovery : lat + 0.12) - lat);
+        if (!Number.isFinite(age) || age < -0.008) targetMag = 0;
+        else if (age < 0.035) targetMag = 0.55 + 0.45 * Math.min(1, (age + 0.008) / 0.04);
+        else if (age < apd - 0.05) targetMag = 0.34;
+        else if (age < apd + 0.08) {
+          // Smooth handoff into Ta — no hard drop at APD.
+          const u = (age - (apd - 0.05)) / 0.13;
+          const ease = 1 - Math.min(1, Math.max(0, u));
+          targetMag = 0.34 * ease * ease;
+        } else targetMag = 0;
+        // Blend in the short Ta envelope so grey recovery continues the fade.
+        if (localRepol > 0.02) {
+          targetMag = Math.max(targetMag, localRepol * 0.55);
+        }
+        const liveAtrialFronts = fieldFronts.some(
+          (f) => f.atrial || isAtrialFrontId(f.id) || f.id === "av",
+        );
+        if (liveAtrialFronts) {
+          const crest = Math.max(frontIntensity, beadCoupling * 1.2);
+          targetMag = Math.max(targetMag * (crest > 0.05 ? 0.25 : 0.55), Math.min(1.25, crest * 1.35));
+        }
+      }
+
+      // Hard causal gate: tissue ahead of LAT stays dark unless a live bead is coupling
+      // into it (the circle is the physiologic initiator).
+      const liveConductionWave = frontIntensity > 0.02 || beadCoupling > 0.03;
       const waitingForVentricularArrival =
         s.tissue === "ventricular" &&
         lat < 1e8 &&
         delayedAge < 0 &&
         !liveConductionWave;
-      if (waitingForVentricularArrival) {
+      if (waitingForVentricularArrival && !isVf) {
         targetMag = 0;
-        s.glow = 0;
+      } else if (liveConductionWave) {
+        // Field crest locked to the bead — continuous with the circle on the fibre.
+        targetMag = Math.max(targetMag, Math.min(1.35, Math.max(frontIntensity, beadCoupling) * 1.5));
       }
 
-      // Smooth toward target: crest rises fast; plateau holds; recovery/trail fades gently
+      // Smooth toward target: crest rises with the bead; chamber fade is slower (ST→T→TP).
       const pastRecovered =
-        lat < 1e8 && t > recovery + 0.12 && localRepol < 0.04 && targetMag < 0.03;
+        lat < 1e8 &&
+        t > recovery + (s.tissue === "atrial" ? 0.06 : 0.18) &&
+        localRepol < 0.04 &&
+        targetMag < 0.03;
       if (targetMag > s.glow) {
-        s.glow += (targetMag - s.glow) * (liveConductionWave ? 0.88 : 0.5);
-      }
-      else if (inRefractory) s.glow += (targetMag - s.glow) * 0.2;
+        s.glow += (targetMag - s.glow) * (liveConductionWave ? 0.96 : s.tissue === "ventricular" ? 0.8 : 0.5);
+      } else if (waitingForVentricularArrival && s.tissue === "ventricular") {
+        s.glow += (targetMag - s.glow) * 0.18;
+        s.glow *= 0.94;
+      } else if (s.tissue === "ventricular") {
+        // Crest can move; whole-chamber fade-out follows recovery, not a hard cut.
+        const fade = liveConductionWave ? 0.62 : localRepol > 0.04 ? 0.22 : 0.16;
+        s.glow += (targetMag - s.glow) * fade;
+      } else if (s.tissue === "atrial") {
+        s.glow += (targetMag - s.glow) * (pastRecovered ? 0.3 : 0.26);
+        if (pastRecovered) s.glow *= 0.95;
+      } else if (inRefractory) s.glow += (targetMag - s.glow) * 0.2;
       else s.glow += (targetMag - s.glow) * (pastRecovered ? 0.2 : 0.16);
-      if (pastRecovered) s.glow *= 0.96;
+      if (pastRecovered && s.tissue === "ventricular") s.glow *= 0.97;
       if (!chamberOk || junctionBlocked || atrialLeakBlocked || basalRingBlocked) s.glow *= isReentry ? 0.9 : 0.88;
-      if (s.glow < 0.0035) s.glow = 0;
+      if (s.glow < 0.0025) s.glow = 0;
 
       // Soft handoff weight — only when this sample has local PVC drive (not global)
       const blendTarget =
@@ -3389,14 +4260,17 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
           : pvcDrive / (pathDrive + pvcDrive + 1e-6);
       s.pvcBlend = s.pvcBlend * 0.88 + blendTarget * 0.12;
       if (!chamberOk) s.pvcBlend *= 0.94;
-      // AVRT / paced: never PVC-orange blend (paced uses lead color via focus contrib)
-      if (isAvrt || isPaced) s.pvcBlend = 0;
+      // AVRT / paced: never PVC-orange blend (paced uses lead color via focus contrib).
+      // Stimulate keeps the blend so its wave reads in the stim color.
+      if (isAvrt || (isPaced && !stimLive)) s.pvcBlend = 0;
 
       const intensity = s.glow;
       const show = intensity > 0.028;
 
       let dir = tmpPathDir;
-      if (tmpFieldAcc.lengthSq() > 1e-8) {
+      if (isAfib && s.tissue === "atrial" && focusDir) {
+        dir.copy(focusDir);
+      } else if (tmpFieldAcc.lengthSq() > 1e-8) {
         dir.copy(tmpFieldAcc).normalize();
       } else if (localRepol > 0.08 && s.tissue === "ventricular") {
         fillChamberLocalRepolDir(
@@ -3404,7 +4278,8 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
           mapSt.depolDir.lengthSq() > 1e-10 ? mapSt.depolDir : mapSt.repolDir,
           s.dir,
           mapSt.originSegmentId ?? s.nearestId,
-          s.pos,
+          s,
+          avPlane,
         );
       } else if (mapSt && mapSt.lat < 1e8 && mapSt.depolDir.lengthSq() > 1e-10) {
         dir.copy(mapSt.depolDir);
@@ -3413,35 +4288,71 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
       }
       if (dir.lengthSq() > 1e-10) {
         if (hisWaveLocal && liveHisFront) {
-          setHisPropagationDir(dir, s.pos, liveHisFront.pos);
-        } else if (isVf && s.tissue === "ventricular") {
+          setHisPropagationDir(dir, s.pos, liveHisFront.pos, avPlane);
+        } else if (isVf) {
           const rate = opts.finding === "vfFine" ? 23 : 11;
           const phase =
             t * Math.PI * 2 * rate +
-            s.pos.x * 8.7 +
-            s.pos.y * 6.1 +
-            s.pos.z * 10.3;
+            s.canon.x * 8.7 +
+            s.canon.y * 6.1 +
+            s.canon.z * 10.3;
           tmpOutward.set(
             Math.sin(phase * 1.13),
-            Math.cos(phase * 0.83 + s.pos.z * 4),
-            Math.sin(phase * 1.47 + s.pos.x * 5),
+            Math.cos(phase * 0.83 + s.canon.z * 4),
+            Math.sin(phase * 1.47 + s.canon.x * 5),
           );
-          projectOntoShellTangent(tmpOutward, s.pos);
+          projectSampleOntoWall(tmpOutward, s);
           if (tmpOutward.lengthSq() > 1e-10) {
             tmpOutward.normalize();
             dir.lerp(tmpOutward, opts.finding === "vfFine" ? 0.9 : 0.68).normalize();
           }
+        } else if (anat && s.tissue === "ventricular") {
+          if (lat < 1e8 && (delayedAge > -0.03 || localRepol > 0.02)) {
+            // The wave radiates from the fibre that reached this spot, across the
+            // wall. Cell-to-cell recovery runs back toward that source.
+            const hpsOrigin =
+              mapSt.originSegmentId === "his" ||
+              isLeftHpsId(mapSt.originSegmentId) ||
+              isRightHpsId(mapSt.originSegmentId);
+            const lateChamber =
+              (blockedChamber === "left" && s.canon.x > 0.04) ||
+              (blockedChamber === "right" && s.canon.x < -0.04);
+            const cellToCell = !hpsOrigin || lateChamber || awaitingBlockFill;
+            const recovering = localRepol > 0.1;
+            const vtFromFocus =
+              opts.finding === "vt" ||
+              opts.finding === "vtMonoLbbb" ||
+              opts.finding === "vtMonoRbbb" ||
+              opts.finding === "vtPoly" ||
+              opts.finding === "torsades";
+            const wave = actMap.waveDir?.[si];
+            if (vtFromFocus && focusDir) dir.copy(focusDir);
+            else if (wave && wave.lengthSq() > 1e-8) dir.copy(wave);
+            else if (mapSt.depolDir.lengthSq() > 1e-10) {
+              dir.copy(mapSt.depolDir);
+              projectSampleOntoWall(dir, s);
+            }
+            if (recovering && cellToCell && dir.lengthSq() > 1e-10) dir.negate();
+            if (dir.lengthSq() < 1e-10) dir.copy(s.outward);
+            else dir.normalize();
+          } else {
+            projectSampleOntoWall(dir, s);
+            if (septalSample) {
+              dir.addScaledVector(s.outward, -dir.dot(s.outward));
+              if (dir.lengthSq() > 1e-10) dir.normalize();
+            }
+          }
         } else if (s.tissue === "ventricular") {
-          projectOntoShellTangent(dir, s.pos);
-          if (localRepol < 0.12) biasVentricularApexward(dir, s.pos);
-          projectOntoShellTangent(dir, s.pos);
+          projectSampleOntoWall(dir, s);
+          if (localRepol < 0.12) biasVentricularApexward(dir, s, avPlane);
+          projectSampleOntoWall(dir, s);
         }
         // Free-wall ventricle: keep LAT trajectory; clip length at the fibrous plane
         // instead of flattening the direction "down"/parallel to the plane.
         const freeWallVent =
-          s.tissue === "ventricular" && !inSeptum(s.pos) && s.pos.y < AV_JUNCTION.planeY - 0.005;
+          s.tissue === "ventricular" && !septalSample && s.avSide > 0.005;
         if (!freeWallVent) {
-          clampDirToAvPlane(s.pos, dir, !allowAvCross);
+          clampAv(s.pos, dir, !allowAvCross);
         }
         // Hold the activation direction through the plateau. Arrows only reorient when
         // a strong new wavefront arrives or true recovery begins — not from weak LAT noise.
@@ -3461,11 +4372,11 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
         let lerpT: number;
         if (isVf) {
           lerpT = opts.finding === "vfFine" ? 0.82 : 0.5;
-        } else if (inPlateau && !strongNew) {
+        } else if (!anat && inPlateau && !strongNew) {
           // Refractory: hold the activation direction — don't wander
           dir.copy(s.dirSmooth);
           lerpT = 0.04;
-        } else if (align < -0.3 && !strongNew && s.glow > 0.1) {
+        } else if (!anat && align < -0.3 && !strongNew && s.glow > 0.1) {
           // Large opposing flip without a dominant new source — reject
           dir.copy(s.dirSmooth);
           lerpT = 0.05;
@@ -3473,11 +4384,13 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
           lerpT = show ? (strongNew ? 0.32 : 0.12) : 0.05;
         }
         if (hisWaveLocal) lerpT = 0.9;
+        // Anatomic wall dipoles have one axis per sample — appear on it, don't swing in.
+        else if (anat && s.tissue === "ventricular" && !isVf) lerpT = show ? Math.max(lerpT, 0.45) : 1;
         s.dirSmooth.lerp(dir, lerpT);
         if (s.dirSmooth.lengthSq() > 1e-8) s.dirSmooth.normalize();
         dir = s.dirSmooth;
         // Same free-wall exception as above — length clip handles the plane.
-        if (!allowAvCross && !freeWallVent) clampDirToAvPlane(s.pos, dir, true);
+        if (!allowAvCross && !freeWallVent) clampAv(s.pos, dir, true);
       }
 
       const kentPurple = SEGMENT_FIELD_COLOR.accessory ?? 0xc070ff;
@@ -3486,13 +4399,13 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
         isAvrt &&
         ((bestW > 0.015 && isKentFieldColor(bestColor)) ||
           (accessoryLive &&
-            nearKentAvCross(s.pos, s.nearestId) &&
+            s.kentCross &&
             isKentFieldColor(bestColor) &&
             bestW > 0.01) ||
           (fromMyoFocus &&
             focusColor != null &&
             isKentFieldColor(focusColor) &&
-            (nearKentAvCross(s.pos, s.nearestId) ||
+            (s.kentCross ||
               s.nearestId === "accessory" ||
               s.nearestId === "accessoryR")));
 
@@ -3528,7 +4441,7 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
                 ? bestColor
                 : s.tissue === "ventricular" && mapSt.lat < 1e8 && mapSt.originColor
                   ? mapSt.originColor
-                  : s.nearestColor;
+                  : tissueColor;
         if (
           s.tissue === "ventricular" &&
           isAtrialFieldColor(pathColor) &&
@@ -3544,7 +4457,7 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
         }
         if (s.tissue === "ventricular" && pathColor !== FIELD_REPOL_GREY && localRepol < 0.12) {
           pathColor = chamberLockedFieldColor(
-            s.pos,
+            s.canon,
             pathColor,
             mapSt.originSegmentId ?? s.nearestId,
             blockedChamber,
@@ -3556,209 +4469,57 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
             : isEctopyFieldColor(bestColor) && !isKentFieldColor(bestColor)
               ? bestColor
               : 0xff8844;
-        const blend = localRepol > 0.2 ? 0 : Math.min(1, Math.max(0, s.pvcBlend));
+        // Muscle captured by the stimulate site shows the stim color until it recovers.
+        const blend = localRepol > 0.2 ? 0 : focusIsStim && fromMyoFocus ? 1 : Math.min(1, Math.max(0, s.pvcBlend));
         const targetCol = tmpWaveColor.setHex(pathColor).lerp(tmpEctopyColor.setHex(ectopyHex), blend);
         s.colorSmooth.lerp(targetCol, liveConductionWave ? 0.82 : show ? 0.22 : 0.08);
         displayColor = s.colorSmooth.getHex();
       }
 
-      if (fieldGroup.visible) {
-        if (!show) {
-          s.arrow.visible = false;
-        } else {
-          const arrowIntensity = intensity;
-          let len = (0.041 + 0.105 * arrowIntensity);
-          len = clipLenAtAvPlane(s.pos, dir, len);
-          s.arrow.visible = true;
-          s.arrow.position.copy(s.pos);
-          s.arrow.setDirection(dir);
-          s.arrow.setLength(len, len * 0.32, len * 0.2);
-          s.arrow.setColor(displayColor);
-          const lm = s.arrow.line.material;
-          const cm = s.arrow.cone.material;
-          const op =
-            localRepol > 0.1 && displayColor === FIELD_REPOL_GREY
-              ? 0.14 + 0.5 * arrowIntensity
-              : 0.1 + 0.62 * arrowIntensity;
-          if (lm instanceof THREE.LineBasicMaterial) lm.opacity = op;
-          if (cm instanceof THREE.MeshBasicMaterial) cm.opacity = op;
-        }
-        s.ball.visible = false;
-      } else {
-        s.arrow.visible = false;
-        s.ball.visible = false;
+      // Mech drive from the same activation the field uses (before glow clear).
+      if (s.tissue === "atrial") {
+        const a =
+          localRepol > 0.12
+            ? intensity * Math.max(0, 1 - localRepol)
+            : intensity;
+        atrialMechSum += Math.min(1, Math.max(0, a));
+        atrialMechN++;
+      } else if (s.tissue === "ventricular") {
+        const v =
+          localRepol > 0.15
+            ? intensity * Math.max(0, 1 - localRepol * 0.85)
+            : intensity;
+        ventMechSum += Math.min(1, Math.max(0, v));
+        ventMechN++;
+      }
+
+      s.arrow.visible = false;
+      s.ball.visible = false;
+      if (!fieldGroup.visible) {
         s.glow = 0;
         s.pvcBlend = 0;
       }
 
-      // Mathematical resultant: sum local depol directions while actively depolarized
-      if (depolarized && s.tissue === "ventricular" && dir.lengthSq() > 1e-8) {
-        const w = ballIntensity * (s.tissue === "ventricular" ? 1.1 : 0.6);
-        tmpSum.addScaledVector(dir, w);
-        nMyo += w;
-        nActive += w * 0.35;
-      }
-
-      // Myocardial samples: origin during recovery; light mass during depol fallback.
-      if (meanGroup.visible && show && intensity > 0.12 && chamberOk) {
-        const mass =
-          fromMyoFocus || engagedTract
-            ? 1.8
-            : s.tissue === "ventricular" && s.pos.x > 0.05
-              ? 1.55
-              : s.tissue === "atrial"
-                ? 0.55
-                : 1;
-        const w = intensity * intensity * mass;
-        if (!isRepol) {
-          tmpSum.addScaledVector(dir, w * 0.5);
-          nMyo += w * 0.5;
-          if (nActive < 0.01) {
-            tmpOrigin.addScaledVector(s.pos, w);
-            nOrigin += w;
-          }
-        } else {
-          nMyo += w;
-          tmpOrigin.addScaledVector(s.pos, w);
-          nOrigin += w;
-        }
-      }
     }
 
-    // Mean arrow: direction + strength from the same lead voltages as the EKG strip;
-    // origin still tracks the activation / recovery front.
-    if (meanGroup.visible) {
-      const fromLeads = meanFromLeads(opts.leads);
-      const hasFronts = nActive > 0.01 && tmpSum.lengthSq() > 1e-8;
-      const hasMyoDepol = !isRepol && nMyo > 0.01 && tmpSum.lengthSq() > 1e-8;
-      let targetDir = smoothMeanDir.clone();
-      let targetStrength = 0;
-      let targetColor = 0x3db8c8;
-      let targetWave = 0x88f0c0;
-      let hasSignal = false;
-
-      if (fromLeads && fromLeads.strength > 0.025) {
-        // Matches I / II / aVF / V1–V6 at the scrub cursor (including T-wave size)
-        targetDir = fromLeads.dir;
-        targetStrength = fromLeads.strength;
-        hasSignal = true;
-        if (isAfib && (opts.mark === "TP" || opts.mark === "P")) {
-          // Fine f-wave atrial mean — never use this while a QRS is on the strip
-          targetStrength = Math.min(0.5, 0.2 + fromLeads.strength);
-          targetColor = 0xe8a838;
-          targetWave = 0xe8a838;
-        } else {
-          targetColor =
-            opts.mark === "P" || opts.mark === "PR"
-              ? 0xf0c040
-              : opts.mark === "T"
-                ? 0x9aa4ae
-                : opts.mark === "ST"
-                  ? 0x6ec896
-                  : 0x3db8c8;
-          targetWave =
-            opts.mark === "P" || opts.mark === "PR"
-              ? 0xf0c040
-              : opts.mark === "T"
-                ? 0x9aa4ae
-                : opts.mark === "ST"
-                  ? 0x8aa0ae
-                  : 0x88f0c0;
-        }
-      } else if (hasFronts || hasMyoDepol) {
-        // Fallback if leads are flat — anatomic travel
-        targetDir = tmpSum.clone().normalize();
-        targetStrength = Math.min(1.35, 0.28 + Math.sqrt(hasFronts ? nActive : nMyo) * 0.22);
-        hasSignal = true;
-        targetColor = opts.mark === "P" || opts.mark === "PR" ? 0xf0c040 : 0x3db8c8;
-        targetWave = opts.mark === "P" || opts.mark === "PR" ? 0xf0c040 : 0x88f0c0;
-      } else if (opts.mark === "TP") {
-        if (isAfib && fromLeads && fromLeads.strength > 0.01) {
-          // Fine f-wave dipole — keep a small atrial mean alive between QRS
-          targetDir = fromLeads.dir;
-          targetStrength = Math.min(0.45, 0.18 + fromLeads.strength * 0.9);
-          hasSignal = true;
-          targetColor = 0xe8a838;
-          targetWave = 0xe8a838;
-        } else {
-          targetStrength = 0;
-          hasSignal = true;
-        }
-      }
-
-      if (lastFindingForMean !== opts.finding) {
-        lastFindingForMean = opts.finding;
-        smoothMeanReady = false;
-      }
-      if (!smoothMeanReady) {
-        if (hasSignal && targetStrength > 0.02) smoothMeanDir.copy(targetDir);
-        smoothMeanStrength = targetStrength;
-        smoothMeanColor.setHex(targetColor);
-        smoothWaveColor.setHex(targetWave);
-        smoothMeanReady = true;
-      } else {
-        if (hasSignal && targetStrength > 0.02) {
-          // Follow the strip closely so BBB / ectopic axes aren't leftover NSR
-          smoothMeanDir.lerp(targetDir, 0.55);
-          if (smoothMeanDir.lengthSq() > 1e-8) smoothMeanDir.normalize();
-        }
-        const sFollow = targetStrength >= smoothMeanStrength ? 0.55 : 0.35;
-        smoothMeanStrength += (targetStrength - smoothMeanStrength) * sFollow;
-        smoothMeanColor.lerp(new THREE.Color(targetColor), 0.28);
-        smoothWaveColor.lerp(new THREE.Color(targetWave), 0.28);
-      }
-
-      // Resultant stays at model center; only its direction tracks the lead dipole / field mean
-      smoothMeanOrigin.copy(RESULTANT_ORIGIN);
-
-      const baseLen =
-        opts.mark === "QRS"
-          ? 1.2
-          : opts.mark === "T"
-            ? 0.95
-            : opts.mark === "P" || opts.mark === "PR"
-              ? 0.85
-              : opts.mark === "ST"
-                ? 0.65
-                : isAfib
-                  ? 0.5
-                  : 0.6;
-      const s = Math.max(0, smoothMeanStrength);
-      const len = Math.max(0.05, baseLen * Math.max(0.04, s));
-      const opacity = Math.min(0.92, 0.1 + 0.8 * Math.min(1, s));
-
-      meanArrow.visible = !isVf;
-      meanArrow.position.copy(smoothMeanOrigin);
-      meanArrow.setDirection(smoothMeanDir);
-      meanArrow.setLength(len, len * 0.24, len * 0.14);
-      meanArrow.setColor(smoothMeanColor.getHex());
-      const lm = meanArrow.line.material;
-      if (lm instanceof THREE.LineBasicMaterial) lm.opacity = opacity;
-      const cm = meanArrow.cone.material;
-      if (cm instanceof THREE.MeshBasicMaterial) cm.opacity = opacity;
-
-      // Wavefront ring = organized activation sheet. Hide during AFib f-waves
-      // (no coherent front); show only for irregular QRS / recovery.
-      const showWaveRing =
-        !isVf &&
-        !(isAfib && (opts.mark === "TP" || opts.mark === "P")) &&
-        Math.max(0, 0.03 + 0.22 * Math.min(1, s)) > 0.04;
-      const waveOpacity = showWaveRing ? Math.max(0, 0.03 + 0.22 * Math.min(1, s)) : 0;
-      wavefront.visible = waveOpacity > 0.04;
-      if (wavefront.visible) {
-        wavefront.position.copy(smoothMeanOrigin);
-        const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), smoothMeanDir);
-        wavefront.quaternion.copy(q);
-        wavefront.scale.setScalar(0.32 + 0.35 * Math.min(1, s));
-        waveMat.color.copy(smoothWaveColor);
-        waveMat.opacity = waveOpacity;
-      }
-    } else {
-      meanArrow.visible = false;
-      wavefront.visible = false;
-      smoothMeanReady = false;
-      smoothMeanStrength = 0;
-    }
+    paintBlanket();
+    // Electromechanical delay: muscle shortens tens of ms after it is captured.
+    const capturedSince = (tissue: "atrial" | "ventricular"): boolean | null => {
+      const leads = liveFoci.filter((f) => f.tissue === tissue);
+      const emDelay = (tissue === "atrial" ? 0.02 : 0.03) / Math.max(0.25, cycleSec);
+      return leads.length ? leads.some((f) => f.since >= emDelay) : null;
+    };
+    const atrialPaced = isPaced ? capturedSince("atrial") : null;
+    const ventPaced = isPaced ? capturedSince("ventricular") : null;
+    applyMechDrive(
+      opts,
+      {
+        atrial: atrialMechN > 0 ? atrialMechSum / atrialMechN : 0,
+        ventricular: ventMechN > 0 ? ventMechSum / ventMechN : 0,
+      },
+      // VVI strip has no P waves: without an atrial lead the atria stay still.
+      isPaced ? { atrial: atrialPaced ?? false, ventricular: ventPaced ?? true } : undefined,
+    );
   }
 
   function update(opts: {
@@ -3774,20 +4535,16 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
     preExcitation?: PreExcitationOpts | null;
     lesionIds?: SegmentId[];
   }) {
-    // Always run physics when either overlay is visible so mean tracks the field
-    if (!meanGroup.visible && !fieldGroup.visible) {
-      meanArrow.visible = false;
-      wavefront.visible = false;
-      pathwayGroup.visible = false;
-      smoothMeanReady = false;
-      smoothMeanStrength = 0;
+    if (!fieldGroup.visible) {
+      for (const b of blanketMeshes) b.mesh.visible = false;
       for (const m of focusMarkers) m.visible = false;
       for (const r of focusRings) r.visible = false;
-      for (const a of branchArrows) a.visible = false;
       for (const s of samples) {
         s.arrow.visible = false;
         s.ball.visible = false;
       }
+      // Still refresh contraction drive from beads / cycle phase.
+      applyMechDrive(opts, { atrial: 0, ventricular: 0 });
       return;
     }
     updatePhysiologic(opts);
@@ -3795,21 +4552,16 @@ function pathwayVectorVisible(f: ActiveFront): boolean {
 
   return {
     root,
-    setMeanVisible: (v: boolean) => {
-      meanGroup.visible = v;
-      pathwayGroup.visible = v;
-      if (!v) {
-        smoothMeanReady = false;
-        smoothMeanStrength = 0;
-        for (const a of branchArrows) a.visible = false;
-      }
-    },
     setFieldVisible: (v: boolean) => {
       fieldGroup.visible = v;
+      if (!v) for (const b of blanketMeshes) b.mesh.visible = false;
     },
+    bindFieldShell,
     getQrsDurationSec: (cycleSec: number) =>
       Math.max(0.06, Math.min(0.28, lastQrsFrac * Math.max(0.25, cycleSec))),
     getQrsFrac: () => lastQrsFrac,
+    getPassiveEngage: () => ({ ...passiveEngage }),
+    getMechDrive: () => ({ atrial: mechAtrial, ventricular: mechVentricular }),
     update,
   };
 }

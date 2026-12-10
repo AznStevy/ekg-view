@@ -30,7 +30,25 @@ export type ActivationSeed = {
 export type ActivationSampleInput = {
   pos: THREE.Vector3;
   tissue: "atrial" | "ventricular" | "insulator";
+  /** Wall outward (anatomic endocardium). When set, LAT dirs stay tangent to this, not the ellipsoid. */
+  outward?: THREE.Vector3;
+  septal?: boolean;
+  /**
+   * Chamber-relative position (x > 0 LV free wall, x < 0 RV free wall, x ≈ 0 septum;
+   * z > 0 anterior LV). When set, chamber / fascicle logic reads this instead of `pos`,
+   * so the same rules work on the anatomic heart where the RV sits in front of the LV.
+   */
+  canon?: THREE.Vector3;
 };
+
+/** Position used for chamber logic (left / right / fascicle territory). */
+function chamberPos(s: ActivationSampleInput): THREE.Vector3 {
+  return s.canon ?? s.pos;
+}
+
+function isSeptal(s: ActivationSampleInput): boolean {
+  return s.septal ?? inSeptum(s.pos);
+}
 
 export type ActivationSampleState = {
   /** Earliest local activation time (cycle fraction); Infinity if never reached */
@@ -62,6 +80,11 @@ export type ActivationMapResult = {
   qrsDurationSec: (cycleSec: number) => number;
   /** QRS width as cycle fraction */
   qrsFrac: number;
+  /**
+   * Anatomic ventricles: direction the activation wave travels at each sample,
+   * away from the conduction fibre that reached it. Empty when unused.
+   */
+  waveDir?: THREE.Vector3[];
 };
 
 /** Precomputed k-NN travel graph — build once per sample set. */
@@ -124,7 +147,8 @@ function tipDepthNorm(pos: THREE.Vector3): number {
  */
 export function regionalApd(pos: THREE.Vector3, tissue: ActivationSampleInput["tissue"]): number {
   if (tissue === "insulator") return 0.05;
-  if (tissue === "atrial") return 0.14 + (1 - tipDepthNorm(pos)) * 0.03;
+  // Atrial APD ~110–130 ms — short vs ventricle, long enough for a smooth Ta fade.
+  if (tissue === "atrial") return 0.11 + (1 - tipDepthNorm(pos)) * 0.02;
   // Nearly uniform APD — recovery order = activation order; absolute times are
   // remapped into the T-wave window so both ventricles crest together on T.
   const base = 0.26;
@@ -180,18 +204,24 @@ export function composeVentricularDepolDir(
 export function buildActivationGraph(
   samples: ActivationSampleInput[],
   _septalSpeedScale = 1.15,
+  opts?: {
+    crosses?: (a: THREE.Vector3, b: THREE.Vector3) => boolean;
+    distance?: (a: THREE.Vector3, b: THREE.Vector3) => number;
+  },
 ): ActivationGraph {
   const n = samples.length;
   const K = Math.min(18, Math.max(1, n - 1));
   const neighbors: number[][] = Array.from({ length: n }, () => []);
   const dists: number[][] = Array.from({ length: n }, () => []);
   const tmp: { j: number; d: number; cross: boolean }[] = [];
+  const crosses = opts?.crosses ?? ((a: THREE.Vector3, b: THREE.Vector3) => crossesAvJunction(a, b));
+  const travel = opts?.distance ?? ((a: THREE.Vector3, b: THREE.Vector3) => myocardialTravelDistance(a, b));
 
   for (let i = 0; i < n; i++) {
     tmp.length = 0;
     const a = samples[i]!;
     if (a.tissue === "insulator") continue;
-    const aSep = inSeptum(a.pos);
+    const aSep = a.septal ?? inSeptum(a.pos);
     for (let j = 0; j < n; j++) {
       if (i === j) continue;
       const b = samples[j]!;
@@ -199,11 +229,11 @@ export function buildActivationGraph(
 
       // AV fibrous plane: chambers stay separate on the activation graph.
       // (His / Kent timing is handled by pathway seeds — do not flood atria with QRS LAT.)
-      if (crossesAvJunction(a.pos, b.pos)) continue;
+      if (crosses(a.pos, b.pos)) continue;
       if (a.tissue !== b.tissue) continue;
 
-      const bSep = inSeptum(b.pos);
-      let d = myocardialTravelDistance(a.pos, b.pos);
+      const bSep = b.septal ?? inSeptum(b.pos);
+      let d = travel(a.pos, b.pos);
       // Shell ↔ septum is one myocardium — slight preference for continuous hops
       if (aSep !== bSep) d *= 0.92;
       else if (aSep && bSep) d *= 0.95;
@@ -258,60 +288,66 @@ export function activationSeedKey(
 }
 
 /** LAF free-wall territory — excludes true septum (septal Purkinje stays intact in LAFB). */
-function inLafTerritory(p: THREE.Vector3): boolean {
-  if (inSeptum(p)) return false;
+function inLafTerritory(s: ActivationSampleInput): boolean {
+  if (isSeptal(s)) return false;
+  const p = chamberPos(s);
   return p.x > 0.12 && p.z > -0.05 && p.y > -1.08;
 }
 
 /** LPF free-wall territory — excludes true septum (septal Purkinje stays intact in LPFB). */
-function inLpfTerritory(p: THREE.Vector3): boolean {
-  if (inSeptum(p)) return false;
+function inLpfTerritory(s: ActivationSampleInput): boolean {
+  if (isSeptal(s)) return false;
+  const p = chamberPos(s);
   return p.x > 0.1 && p.z < -0.12 && p.y < -0.35;
 }
 
-function inLeftVentTerritory(p: THREE.Vector3): boolean {
-  if (inSeptum(p)) {
-    const { n } = septumCoords(p);
-    return n >= -0.02;
-  }
-  return p.x >= 0.02;
+/** Signed position across the septum (+ left face, − right face). */
+function septalFace(s: ActivationSampleInput): number {
+  return s.canon ? s.canon.x : septumCoords(s.pos).n;
+}
+
+function inLeftVentTerritory(s: ActivationSampleInput): boolean {
+  if (isSeptal(s)) return septalFace(s) >= -0.02;
+  return chamberPos(s).x >= 0.02;
 }
 
 /** RV free wall + right septal face. */
-function inRightVentTerritory(p: THREE.Vector3): boolean {
-  if (inSeptum(p)) {
-    const { n } = septumCoords(p);
-    return n < -0.02;
-  }
-  return p.x < 0.02;
+function inRightVentTerritory(s: ActivationSampleInput): boolean {
+  if (isSeptal(s)) return septalFace(s) < -0.02;
+  return chamberPos(s).x < 0.02;
 }
 
 /** Extra travel cost when myocardium must fill a blocked HPS territory. */
 function blockHopScale(
-  a: THREE.Vector3,
-  b: THREE.Vector3,
+  from: ActivationSampleInput,
+  to: ActivationSampleInput,
   chamber: "left" | "right" | null | undefined,
   fascicle: "laf" | "lpf" | null | undefined,
 ): number {
+  const a = chamberPos(from);
+  const b = chamberPos(to);
   let s = 1;
+  // Blocked chamber: muscle-only conduction, ~¼–⅓ of Purkinje-fed fill.
+  const cross = 4;
+  const wall = 3;
   if (chamber === "left") {
     // RV → LV septal cross, then slower LV free-wall fill (no left Purkinje).
-    if (a.x < 0.06 && b.x > 0.06) s *= 2.1;
-    else if (b.x > 0.08) s *= 1.65;
+    if (a.x < 0.06 && b.x > 0.06) s *= cross;
+    else if (b.x > 0.08) s *= wall;
   } else if (chamber === "right") {
-    if (a.x > -0.06 && b.x < -0.06) s *= 2.1;
-    else if (b.x < -0.08) s *= 1.65;
+    if (a.x > -0.06 && b.x < -0.06) s *= cross;
+    else if (b.x < -0.08) s *= wall;
   }
+  // Blocked-fascicle territory has no Purkinje: muscle-only conduction (~¼ Purkinje speed).
+  const fs = 2.5;
   if (fascicle === "laf") {
-    const aT = inLafTerritory(a);
-    const bT = inLafTerritory(b);
-    if (!aT && bT) s *= 1.7;
-    else if (bT) s *= 1.25;
+    const aT = inLafTerritory(from);
+    const bT = inLafTerritory(to);
+    if (bT) s *= aT ? fs : fs * 1.2;
   } else if (fascicle === "lpf") {
-    const aT = inLpfTerritory(a);
-    const bT = inLpfTerritory(b);
-    if (!aT && bT) s *= 1.7;
-    else if (bT) s *= 1.25;
+    const aT = inLpfTerritory(from);
+    const bT = inLpfTerritory(to);
+    if (bT) s *= aT ? fs : fs * 1.2;
   }
   return s;
 }
@@ -392,21 +428,22 @@ export function buildActivationMap(opts: BuildActivationMapOpts): ActivationMapR
         if (wantVent && s.tissue !== "ventricular") continue;
         if (wantAtrial && s.tissue !== "atrial") continue;
         if (pass === 0) {
-          if (seed.segmentId === "his" && !inSeptum(s.pos)) continue;
+          if (seed.segmentId === "his" && !isSeptal(s)) continue;
           // Prefer chamber-matched snap for initial seeds (propagation may still cross in BBB)
           if (seed.segmentId === "purkinjeL" || seed.segmentId === "lbb" || seed.segmentId === "lbba" || seed.segmentId === "lbbp") {
-            if (inRightVentTerritory(s.pos)) continue;
+            if (inRightVentTerritory(s)) continue;
           }
           if (seed.segmentId === "purkinjeR" || seed.segmentId === "rbb") {
-            if (inLeftVentTerritory(s.pos)) continue;
+            if (inLeftVentTerritory(s)) continue;
           }
           // Chamber block: free-wall seeds stay on the intact side; His may seed septum
           if (seed.segmentId !== "his") {
-            if (blockedChamber === "left" && s.pos.x > -0.1) continue;
-            if (blockedChamber === "right" && s.pos.x < 0.1) continue;
+            const cx = chamberPos(s).x;
+            if (blockedChamber === "left" && cx > -0.1) continue;
+            if (blockedChamber === "right" && cx < 0.1) continue;
           }
-          if (blockedFascicle === "laf" && inLafTerritory(s.pos)) continue;
-          if (blockedFascicle === "lpf" && inLpfTerritory(s.pos)) continue;
+          if (blockedFascicle === "laf" && inLafTerritory(s)) continue;
+          if (blockedFascicle === "lpf" && inLpfTerritory(s)) continue;
         }
         const d = s.pos.distanceToSquared(_seedPos);
         if (d < bestD) {
@@ -473,16 +510,18 @@ export function buildActivationMap(opts: BuildActivationMapOpts): ActivationMapR
     const originSeg = states[i]!.originSegmentId;
     const neigh = neighbors[i]!;
     const nd = dists[i]!;
-    const from = opts.samples[i]!.pos;
+    const fromSample = opts.samples[i]!;
     const fromHis = originSeg === "his";
     for (let k = 0; k < neigh.length; k++) {
       const j = neigh[k]!;
-      const to = opts.samples[j]!.pos;
+      const toSample = opts.samples[j]!;
+      const to = chamberPos(toSample);
+      const toSeptal = isSeptal(toSample);
       // His paints septum (red). In complete BBB, allow myocardial spill from septum
       // into the blocked chamber — but recolor as intact-chamber conduction (not His red).
       let writeColor = origin;
       let writeSeg = originSeg;
-      if (fromHis && !inSeptum(to)) {
+      if (fromHis && !toSeptal) {
         const spillLeft = blockedChamber === "left" && to.x > 0.02;
         const spillRight = blockedChamber === "right" && to.x < -0.02;
         if (!spillLeft && !spillRight) continue;
@@ -495,10 +534,10 @@ export function buildActivationMap(opts: BuildActivationMapOpts): ActivationMapR
         const rightOrigin = writeSeg === "rbb" || writeSeg === "purkinjeR";
         const leftOrigin =
           writeSeg === "lbb" || writeSeg === "lbba" || writeSeg === "lbbp" || writeSeg === "purkinjeL";
-        if (rightOrigin && !inSeptum(to) && to.x > 0.06) continue;
-        if (leftOrigin && !inSeptum(to) && to.x < -0.06) continue;
+        if (rightOrigin && !toSeptal && to.x > 0.06) continue;
+        if (leftOrigin && !toSeptal && to.x < -0.06) continue;
       }
-      const scale = blockHopScale(from, to, blockedChamber, blockedFascicle);
+      const scale = blockHopScale(fromSample, toSample, blockedChamber, blockedFascicle);
       const cand = ti + nd[k]! * myoSpeed * scale;
       if (cand + 1e-9 < states[j]!.lat) {
         states[j]!.lat = cand;
@@ -517,11 +556,11 @@ export function buildActivationMap(opts: BuildActivationMapOpts): ActivationMapR
     for (let i = 0; i < n; i++) {
       const s = opts.samples[i]!;
       if (s.tissue !== "ventricular") continue;
-      const onBlocked =
-        blockedChamber === "left" ? s.pos.x > 0.06 : s.pos.x < -0.06;
+      const cx = chamberPos(s).x;
+      const onBlocked = blockedChamber === "left" ? cx > 0.06 : cx < -0.06;
       if (!onBlocked) continue;
       // Keep true septum His red; recolor free-wall / outer septum face
-      if (inSeptum(s.pos) && Math.abs(s.pos.x) < 0.1) continue;
+      if (isSeptal(s) && Math.abs(cx) < 0.1) continue;
       const st = states[i]!;
       if (st.lat >= INF) continue;
       if (st.originSegmentId === "his" || st.originColor === 0xff5e6c) {
@@ -535,7 +574,9 @@ export function buildActivationMap(opts: BuildActivationMapOpts): ActivationMapR
    * Free-wall samples must not pull direction toward the contralateral ventricle
    * (global LAT often ends on the LV lateral wall → every arrow streams left).
    */
-  const chamberLink = (a: THREE.Vector3, b: THREE.Vector3): number => {
+  const chamberLink = (sa: ActivationSampleInput, sb: ActivationSampleInput): number => {
+    const a = chamberPos(sa);
+    const b = chamberPos(sb);
     if (Math.abs(a.x) < 0.12 || Math.abs(b.x) < 0.12) return 1; // septum / midline OK
     if (a.x * b.x < 0) return 0.04; // opposite free walls
     return 1;
@@ -552,9 +593,13 @@ export function buildActivationMap(opts: BuildActivationMapOpts): ActivationMapR
       continue;
     }
     st.recovery = st.lat + st.apd;
-    const pos = opts.samples[i]!.pos;
-    const freeWall = !inSeptum(pos);
-    if (freeWall) ellipsoidNormal(pos, _nrm);
+    const sample = opts.samples[i]!;
+    const pos = sample.pos;
+    const freeWall = !(sample.septal ?? inSeptum(pos));
+    if (freeWall) {
+      if (sample.outward && sample.outward.lengthSq() > 1e-10) _nrm.copy(sample.outward);
+      else ellipsoidNormal(pos, _nrm);
+    }
     _depol.set(0, 0, 0);
     let wDep = 0;
     const neigh = neighbors[i]!;
@@ -569,7 +614,7 @@ export function buildActivationMap(opts: BuildActivationMapOpts): ActivationMapR
       const dLat = sj.lat - st.lat;
       // Only later tissue — direction of electrical spread
       if (dLat > 1e-5) {
-        const link = chamberLink(pos, other);
+        const link = chamberLink(sample, opts.samples[j]!);
         const tang =
           freeWall ? Math.max(0.12, 1 - Math.abs(_edge.dot(_nrm))) : 1;
         _depol.addScaledVector(_edge, dLat * link * tang);
@@ -590,7 +635,7 @@ export function buildActivationMap(opts: BuildActivationMapOpts): ActivationMapR
         _edge.set(pos.x - other.x, pos.y - other.y, pos.z - other.z);
         if (_edge.lengthSq() < 1e-10) continue;
         _edge.normalize();
-        const link = chamberLink(pos, other);
+        const link = chamberLink(sample, opts.samples[j]!);
         const tang =
           freeWall ? Math.max(0.12, 1 - Math.abs(_edge.dot(_nrm))) : 1;
         const wgt = (st.lat - sj.lat) * link * tang;
@@ -601,13 +646,20 @@ export function buildActivationMap(opts: BuildActivationMapOpts): ActivationMapR
       else st.depolDir.copy(SEPTUM_WALL.longAxis);
     }
     // Chamber-local: kill residual contralateral pull on free wall
-    if (pos.x < -0.14 && st.depolDir.x > 0) st.depolDir.x *= 0.08;
-    if (pos.x > 0.14 && st.depolDir.x < 0) st.depolDir.x *= 0.08;
+    if (!sample.canon && pos.x < -0.14 && st.depolDir.x > 0) st.depolDir.x *= 0.08;
+    if (!sample.canon && pos.x > 0.14 && st.depolDir.x < 0) st.depolDir.x *= 0.08;
     if (st.depolDir.lengthSq() > 1e-10) st.depolDir.normalize();
     // Keep free-wall arrows on the myocardial shell (no radial "out of the heart")
-    if (freeWall) projectOntoShellTangent(st.depolDir, pos);
+    if (freeWall) {
+      if (sample.outward && sample.outward.lengthSq() > 1e-10) {
+        st.depolDir.addScaledVector(sample.outward, -st.depolDir.dot(sample.outward));
+        if (st.depolDir.lengthSq() > 1e-10) st.depolDir.normalize();
+      } else {
+        projectOntoShellTangent(st.depolDir, pos);
+      }
+    }
     // Anterograde map: no field current across the fibrous AV plane (His gap only)
-    clampDirToAvPlane(pos, st.depolDir, true);
+    if (!sample.outward) clampDirToAvPlane(pos, st.depolDir, true);
 
     // Recovery wavefront: toward neighbors that recover later (same order as depol
     // when APD ≈ constant). Fallback to depolDir if the gradient is flat.
@@ -623,7 +675,7 @@ export function buildActivationMap(opts: BuildActivationMapOpts): ActivationMapR
       _edge.normalize();
       const dRec = sj.recovery - st.recovery;
       if (dRec > 1e-5) {
-        const link = chamberLink(pos, other);
+        const link = chamberLink(sample, opts.samples[j]!);
         const tang =
           freeWall ? Math.max(0.12, 1 - Math.abs(_edge.dot(_nrm))) : 1;
         _repol.addScaledVector(_edge, dRec * link * tang);
@@ -641,11 +693,18 @@ export function buildActivationMap(opts: BuildActivationMapOpts): ActivationMapR
     if (st.depolDir.lengthSq() > 1e-10) {
       st.repolDir.lerp(st.depolDir, 0.9).normalize();
     }
-    if (pos.x < -0.14 && st.repolDir.x > 0) st.repolDir.x *= 0.08;
-    if (pos.x > 0.14 && st.repolDir.x < 0) st.repolDir.x *= 0.08;
+    if (!sample.canon && pos.x < -0.14 && st.repolDir.x > 0) st.repolDir.x *= 0.08;
+    if (!sample.canon && pos.x > 0.14 && st.repolDir.x < 0) st.repolDir.x *= 0.08;
     if (st.repolDir.lengthSq() > 1e-10) st.repolDir.normalize();
-    if (freeWall) projectOntoShellTangent(st.repolDir, pos);
-    clampDirToAvPlane(pos, st.repolDir, true);
+    if (freeWall) {
+      if (sample.outward && sample.outward.lengthSq() > 1e-10) {
+        st.repolDir.addScaledVector(sample.outward, -st.repolDir.dot(sample.outward));
+        if (st.repolDir.lengthSq() > 1e-10) st.repolDir.normalize();
+      } else {
+        projectOntoShellTangent(st.repolDir, pos);
+      }
+    }
+    if (!sample.outward) clampDirToAvPlane(pos, st.repolDir, true);
   }
 
   // Spatially smooth free-wall directions so the shell grid reads as one coherent
@@ -657,7 +716,7 @@ export function buildActivationMap(opts: BuildActivationMapOpts): ActivationMapR
         const st = states[i]!;
         const sample = opts.samples[i]!;
         smoothDepol[i]!.copy(st.depolDir);
-        if (st.lat >= INF || sample.tissue !== "ventricular" || inSeptum(sample.pos)) continue;
+        if (st.lat >= INF || sample.tissue !== "ventricular" || isSeptal(sample)) continue;
         const neigh = neighbors[i]!;
         _depol.copy(st.depolDir);
         let w = 1;
@@ -675,18 +734,29 @@ export function buildActivationMap(opts: BuildActivationMapOpts): ActivationMapR
         }
         if (w > 1e-6) smoothDepol[i]!.copy(_depol.multiplyScalar(1 / w));
         if (smoothDepol[i]!.lengthSq() > 1e-10) smoothDepol[i]!.normalize();
-        projectOntoShellTangent(smoothDepol[i]!, sample.pos);
-        clampDirToAvPlane(sample.pos, smoothDepol[i]!, true);
+        if (sample.outward && sample.outward.lengthSq() > 1e-10) {
+          smoothDepol[i]!.addScaledVector(sample.outward, -smoothDepol[i]!.dot(sample.outward));
+          if (smoothDepol[i]!.lengthSq() > 1e-10) smoothDepol[i]!.normalize();
+        } else {
+          projectOntoShellTangent(smoothDepol[i]!, sample.pos);
+          clampDirToAvPlane(sample.pos, smoothDepol[i]!, true);
+        }
       }
       for (let i = 0; i < n; i++) {
         const st = states[i]!;
         if (st.lat >= INF) continue;
         if (opts.samples[i]!.tissue !== "ventricular") continue;
-        if (inSeptum(opts.samples[i]!.pos)) continue;
+        if (isSeptal(opts.samples[i]!)) continue;
         st.depolDir.copy(smoothDepol[i]!);
         st.repolDir.lerp(st.depolDir, 0.85);
         if (st.repolDir.lengthSq() > 1e-10) st.repolDir.normalize();
-        projectOntoShellTangent(st.repolDir, opts.samples[i]!.pos);
+        const outN = opts.samples[i]!.outward;
+        if (outN && outN.lengthSq() > 1e-10) {
+          st.repolDir.addScaledVector(outN, -st.repolDir.dot(outN));
+          if (st.repolDir.lengthSq() > 1e-10) st.repolDir.normalize();
+        } else {
+          projectOntoShellTangent(st.repolDir, opts.samples[i]!.pos);
+        }
       }
     }
   }

@@ -3,6 +3,12 @@ import {
   classifyBundleBlocks,
   type BundleBlockId,
 } from "./branchBlock";
+import {
+  VT_STRIP_BEATS,
+  VT_STRIP_CYCLE_SEC,
+  VT_STRIP_P_SEC,
+  findingIsMonoVt,
+} from "./ectopyFocus";
 
 /** Physiologic activation window along one pathway branch (normalized cycle) */
 export type BranchWindow = {
@@ -30,6 +36,27 @@ export const PURKINJE_L_LPF_CURVES = new Set([3, 4, 5, 6]);
 /** LV septal Purkinje (from LBB septal branch tip) — intact whenever LBB itself is up,
  *  including isolated LAFB / LPFB (not part of either free-wall fascicle fan). */
 export const PURKINJE_L_SEPTAL_CURVES = new Set([7]);
+
+export type PurkinjeFan = "laf" | "lpf" | "septal";
+export type CurveAttach = { parentCurve: number; atU: number };
+
+/** Per-layout Purkinje / Kent curve roles. Simplified PATHS keep the defaults below. */
+export type PathwayCurveLayout = {
+  id: number;
+  lvFan: (ci: number) => PurkinjeFan | null;
+  rAttach: Record<number, CurveAttach>;
+  rbbIntra: Record<number, CurveAttach>;
+  septalAttach: CurveAttach & { curveIndex: number };
+  kentPurk: { accessory: number; accessoryR: number };
+};
+
+let nextCurveLayoutId = 1;
+
+export function makePathwayCurveLayout(
+  spec: Omit<PathwayCurveLayout, "id">,
+): PathwayCurveLayout {
+  return { ...spec, id: nextCurveLayoutId++ };
+}
 
 export function isAtrialSeg(id: SegmentId): boolean {
   return id === "sa" || id === "internodal" || id === "myocardiumA" || id === "flutter";
@@ -92,24 +119,25 @@ export function impulseBallVisible(opts: {
 
   if (!usesEkgSyncedImpulseBalls(finding) || reentryFinding) return true;
 
-  if (!active.has(id)) return false;
-
+  // The strip's "active" list is only a highlight. The schedule window decides
+  // when a bead may travel — cutting on active left beads vanishing mid-fibre.
   if (isAtrialSeg(id)) return mark === "P" || mark === "PR";
-  if (id === "av") return mark === "PR";
+  if (id === "av") return mark === "PR" || mark === "QRS";
   if (isVentricularSeg(id)) return allowVentBalls || hisPrHandoff;
-
-  return true;
+  return active.has(id);
 }
 
-/** Tip-hold only for long Purkinje/Kent tracts — landmarks should not linger. */
+/** Tip-hold so the bead is still visible as it finishes the distal end. */
 export function impulseTipHoldFrac(id: SegmentId): number {
-  if (id === "sa" || id === "internodal" || id === "av" || id === "his") return 0;
-  if (id === "rbb" || id === "lbb" || id === "lbba" || id === "lbbp") return 0.04;
-  if (id === "purkinjeL" || id === "purkinjeR") return 0.16;
-  if (id === "avnrtSlow" || id === "avnrtFast") return 0.12;
+  if (id === "sa" || id === "internodal" || id === "av") return 0;
+  if (id === "his") return 0.03;
+  if (id === "rbb" || id === "lbb" || id === "lbba" || id === "lbbp") return 0.08;
+  if (id === "purkinjeL" || id === "purkinjeR") return 0.2;
+  // Closed circuit: each limb hands straight to the other, so no tip linger.
+  if (id === "avnrtSlow" || id === "avnrtFast") return 0;
   if (id === "accessory" || id === "accessoryR") return 0.12;
   if (id === "flutter") return 0.04;
-  return 0.06;
+  return 0.08;
 }
 
 /**
@@ -120,17 +148,60 @@ export const NSR_BRANCHES: BranchWindow[] = [
   { id: "sa", t0: 0.05, t1: 0.08, group: "pacemaker" },
   { id: "internodal", t0: 0.06, t1: 0.18, group: "atrial" },
   { id: "av", t0: 0.15, t1: 0.22, group: "av-delay" },
-  { id: "his", t0: 0.19, t1: 0.245, group: "his" },
-  { id: "rbb", t0: 0.24, t1: 0.26, group: "bundles" },
-  { id: "lbb", t0: 0.24, t1: 0.26, group: "bundles" },
-  { id: "lbba", t0: 0.26, t1: 0.28, group: "fascicles" },
-  { id: "lbbp", t0: 0.26, t1: 0.28, group: "fascicles" },
-  { id: "purkinjeR", t0: 0.28, t1: 0.305, group: "purkinje" },
-  { id: "purkinjeL", t0: 0.28, t1: 0.305, group: "purkinje" },
+  { id: "his", t0: 0.19, t1: 0.25, group: "his" },
+  // Long enough to watch the ball travel the fibre, still inside the QRS.
+  // Fascicles wait for the left bundle to reach the fork; Purkinje waits for them.
+  { id: "rbb", t0: 0.245, t1: 0.36, group: "bundles" },
+  { id: "lbb", t0: 0.245, t1: 0.32, group: "bundles" },
+  { id: "lbba", t0: 0.31, t1: 0.4, group: "fascicles" },
+  { id: "lbbp", t0: 0.31, t1: 0.41, group: "fascicles" },
+  { id: "purkinjeR", t0: 0.33, t1: 0.44, group: "purkinje" },
+  { id: "purkinjeL", t0: 0.39, t1: 0.48, group: "purkinje" },
 ];
 
 /** Authored NSR cycle length — P/QRS/HPS durations are milliseconds of this paper. */
 export const NSR_PAPER_SEC = 0.86;
+
+/** P-wave centre and R peak of the NSR strip (sampleNsr), in seconds. */
+const NSR_P_SEC = 0.1 * NSR_PAPER_SEC;
+const NSR_R_SEC = 0.32 * NSR_PAPER_SEC;
+
+/**
+ * One beat of a multi-second strip, built from NSR_BRANCHES in absolute seconds:
+ * the atrial half rides the P wave, the His–Purkinje half rides the R peak, so beads
+ * and field keep NSR's relation to the trace. A P without an R stops in the AV node
+ * (`block: "av"`), just past it in the His bundle (`block: "his"`), or stays atrial.
+ */
+function nsrPaperBeat(
+  beat: { pSec?: number | null; rSec?: number | null; block?: "av" | "his" },
+  cycleSec: number,
+): BranchWindow[] {
+  const frac = (sec: number) => sec / cycleSec;
+  const pShift = beat.pSec != null ? beat.pSec - NSR_P_SEC : null;
+  const rShift = beat.rSec != null ? beat.rSec - NSR_R_SEC : null;
+  const out: BranchWindow[] = [];
+  for (const b of NSR_BRANCHES) {
+    const t0 = b.t0 * NSR_PAPER_SEC;
+    const t1 = b.t1 * NSR_PAPER_SEC;
+    if (b.group === "pacemaker" || b.group === "atrial") {
+      if (pShift != null) out.push({ ...b, t0: frac(t0 + pShift), t1: frac(t1 + pShift) });
+    } else if (b.id === "av") {
+      if (pShift == null) continue;
+      if (rShift != null) {
+        out.push({ ...b, t0: frac(t0 + pShift), t1: frac(t1 + rShift) });
+      } else if (beat.block === "his") {
+        out.push({ ...b, t0: frac(t0 + pShift), t1: frac(t1 + pShift) });
+      } else if (beat.block === "av") {
+        out.push({ ...b, t0: frac(t0 + pShift), t1: frac(t0 + (t1 - t0) * 0.6 + pShift), u1: 0.6 });
+      }
+    } else if (rShift != null) {
+      out.push({ ...b, t0: frac(t0 + rShift), t1: frac(t1 + rShift) });
+    } else if (b.id === "his" && pShift != null && beat.block === "his") {
+      out.push({ ...b, t0: frac(t0 + pShift), t1: frac(t0 + (t1 - t0) * 0.5 + pShift), u1: 0.5 });
+    }
+  }
+  return out;
+}
 
 /** True when this finding's schedule is a single NSR-like beat that should keep absolute P/QRS ms. */
 export function findingUsesNsrPaperTiming(finding: string | undefined): boolean {
@@ -202,8 +273,8 @@ const PURKINJE_R_ATTACH: Record<number, { parentCurve: number; atU: number }> = 
   1: { parentCurve: 1, atU: 1 },
   2: { parentCurve: 0, atU: 1 },
   3: { parentCurve: 0, atU: 1 },
-  /** RBB_MID is ~halfway along the main septal cord (5 control points) */
-  4: { parentCurve: 0, atU: 0.5 },
+  /** RBB_MID sits just under halfway along the septal cord. */
+  4: { parentCurve: 0, atU: 0.47 },
 };
 
 /** LV septal Purkinje curve 7 starts at the tip of LBB curve 1 (septal branch). */
@@ -244,6 +315,7 @@ function anteParentsFor(
   id: SegmentId,
   curveIndex: number | undefined,
   lesions: Set<SegmentId>,
+  layout: PathwayCurveLayout,
 ): SegmentId[] | null {
   switch (id) {
     case "internodal":
@@ -262,16 +334,17 @@ function anteParentsFor(
     case "purkinjeR":
       return ["rbb"];
     case "purkinjeL": {
-      if (curveIndex === PURKINJE_L_SEPTAL_ATTACH.curveIndex) {
+      const fan = curveIndex != null ? layout.lvFan(curveIndex) : null;
+      if (fan === "septal") {
         return lesions.has("lbb") ? [] : ["lbb"];
       }
       // LAF rays wait for anterior fascicle — never unlock on LBB alone
-      if (curveIndex != null && PURKINJE_L_LAF_CURVES.has(curveIndex)) {
+      if (fan === "laf") {
         if (!lesions.has("lbba")) return ["lbba"];
         if (!lesions.has("lbb")) return ["lbb"];
         return [];
       }
-      if (curveIndex != null && PURKINJE_L_LPF_CURVES.has(curveIndex)) {
+      if (fan === "lpf") {
         if (!lesions.has("lbbp")) return ["lbbp"];
         if (!lesions.has("lbb")) return ["lbb"];
         return [];
@@ -338,6 +411,7 @@ function parentHandoffTime(
   visited: Set<string>,
   child?: BranchWindow,
   preferCurve?: number,
+  curveLayout?: PathwayCurveLayout,
 ): number | null {
   if (lesions.has(parentId)) return null;
 
@@ -356,6 +430,7 @@ function parentHandoffTime(
         lesions,
         evalCi,
         new Set(visited),
+        curveLayout,
       );
       if (!win) continue;
       const handoff = win.t0 + HANDOFF_FRAC * Math.max(1e-4, win.t1 - win.t0);
@@ -377,6 +452,7 @@ function curveArrivalTime(
   lesions: Set<SegmentId>,
   visited: Set<string>,
   child?: BranchWindow,
+  curveLayout?: PathwayCurveLayout,
 ): number | null {
   if (lesions.has(parentId)) return null;
   const u = Math.min(1, Math.max(0, atU));
@@ -392,6 +468,7 @@ function curveArrivalTime(
       lesions,
       parentCurve,
       new Set(visited),
+      curveLayout,
     );
     if (!win) continue;
     const arrive = win.t0 + u * Math.max(1e-4, win.t1 - win.t0);
@@ -406,6 +483,31 @@ const KENT_PURK_CURVE: Record<"accessory" | "accessoryR", number> = {
   accessoryR: 0,
 };
 
+export const DEFAULT_PATHWAY_CURVE_LAYOUT: PathwayCurveLayout = {
+  id: 0,
+  lvFan: (ci) => {
+    if (PURKINJE_L_SEPTAL_CURVES.has(ci)) return "septal";
+    if (PURKINJE_L_LAF_CURVES.has(ci)) return "laf";
+    if (PURKINJE_L_LPF_CURVES.has(ci)) return "lpf";
+    return null;
+  },
+  rAttach: PURKINJE_R_ATTACH,
+  rbbIntra: INTRA_CURVE_GATE.rbb ?? { 1: { parentCurve: 0, atU: 1 } },
+  septalAttach: PURKINJE_L_SEPTAL_ATTACH,
+  kentPurk: KENT_PURK_CURVE,
+};
+
+export function purkinjeLBlockedByFascicle(
+  ci: number,
+  lesions: Set<SegmentId>,
+  layout: PathwayCurveLayout = DEFAULT_PATHWAY_CURVE_LAYOUT,
+): boolean {
+  const fan = layout.lvFan(ci);
+  if (fan === "laf" && lesions.has("lbba") && !lesions.has("lbbp")) return true;
+  if (fan === "lpf" && lesions.has("lbbp") && !lesions.has("lbba")) return true;
+  return false;
+}
+
 /**
  * Causal impulse window: child balls/glow cannot start until the correct upstream
  * tract has reached the junction. `curveIndex` selects LAF vs LPF Purkinje parents
@@ -417,16 +519,18 @@ export function effectiveImpulseWindow(
   lesionIds?: Iterable<SegmentId>,
   curveIndex?: number,
   visited?: Set<string>,
+  curveLayout?: PathwayCurveLayout,
 ): { t0: number; t1: number } | null {
   const lesions = lesionIds instanceof Set ? lesionIds : new Set(lesionIds ?? []);
+  const layout = curveLayout ?? DEFAULT_PATHWAY_CURVE_LAYOUT;
   const ci = curveIndex ?? b.curveIndex;
   const topLevel = visited == null;
-  const cacheKey = `${ci ?? "*"}|${[...lesions].sort().join(",")}`;
+  const cacheKey = `${layout.id}|${ci ?? "*"}|${[...lesions].sort().join(",")}`;
   if (topLevel) {
     const cached = EFFECTIVE_WINDOW_CACHE.get(branches)?.get(b)?.get(cacheKey);
     if (cached !== undefined) return cached;
   }
-  const vKey = `${b.id}:${ci ?? "*"}:${b.reverse ? "r" : "a"}:${b.t0.toFixed(3)}`;
+  const vKey = `${layout.id}:${b.id}:${ci ?? "*"}:${b.reverse ? "r" : "a"}:${b.t0.toFixed(3)}`;
   const seen = visited ?? new Set<string>();
   if (seen.has(vKey)) {
     // Cycle guard — fall back to raw schedule
@@ -434,7 +538,10 @@ export function effectiveImpulseWindow(
   }
   seen.add(vKey);
 
-  const rawSpan = Math.max(0.018, b.t1 - b.t0);
+  const rawSpan = Math.max(0.004, b.t1 - b.t0);
+  // Shortest drawn travel. Cycle-fraction floors are authored for the 0.86 s NSR
+  // paper; on multi-second strips they would stretch a 26 ms SA window to 128 ms.
+  const minSpan = Math.min(0.04, rawSpan * 1.35);
   let t0 = b.t0;
 
   /** AVRT/AVNRT schedules are tight loops — delay start only, don't push t1 or the
@@ -449,7 +556,7 @@ export function effectiveImpulseWindow(
 
   // Same-segment sequencing (e.g. moderator band after main RBB tip)
   if (!b.reverse && ci != null) {
-    const intra = INTRA_CURVE_GATE[b.id]?.[ci];
+    const intra = b.id === "rbb" ? layout.rbbIntra[ci] : INTRA_CURVE_GATE[b.id]?.[ci];
     if (intra) {
       const arrive = curveArrivalTime(
         b.id,
@@ -459,6 +566,7 @@ export function effectiveImpulseWindow(
         lesions,
         seen,
         b,
+        layout,
       );
       if (arrive != null) t0 = Math.max(t0, arrive);
     }
@@ -468,20 +576,21 @@ export function effectiveImpulseWindow(
   if (
     !b.reverse &&
     b.id === "purkinjeL" &&
-    ci === PURKINJE_L_SEPTAL_ATTACH.curveIndex
+    ci === layout.septalAttach.curveIndex
   ) {
     const arrive = curveArrivalTime(
       "lbb",
-      PURKINJE_L_SEPTAL_ATTACH.parentCurve,
-      PURKINJE_L_SEPTAL_ATTACH.atU,
+      layout.septalAttach.parentCurve,
+      layout.septalAttach.atU,
       branches,
       lesions,
       seen,
       b,
+      layout,
     );
     if (arrive != null) t0 = Math.max(t0, arrive);
-  } else if (!b.reverse && b.id === "purkinjeR" && ci != null && PURKINJE_R_ATTACH[ci]) {
-    const gate = PURKINJE_R_ATTACH[ci]!;
+  } else if (!b.reverse && b.id === "purkinjeR" && ci != null && layout.rAttach[ci]) {
+    const gate = layout.rAttach[ci]!;
     const arrive = curveArrivalTime(
       "rbb",
       gate.parentCurve,
@@ -490,24 +599,27 @@ export function effectiveImpulseWindow(
       lesions,
       seen,
       b,
+      layout,
     );
     if (arrive != null) t0 = Math.max(t0, arrive);
   } else if (b.reverse && (b.id === "accessory" || b.id === "accessoryR")) {
     // Orthodromic Kent: wait for the ventricular tip ray only — not every Purkinje twig
     const purk: SegmentId = b.id === "accessory" ? "purkinjeL" : "purkinjeR";
-    const tipCi = KENT_PURK_CURVE[b.id];
-    const h = parentHandoffTime(purk, branches, lesions, seen, b, tipCi);
+    const tipCi = layout.kentPurk[b.id];
+    const h = parentHandoffTime(purk, branches, lesions, seen, b, tipCi, layout);
     if (h != null) t0 = Math.max(t0, h);
   } else {
-    const parents = b.reverse ? retroParentsFor(b.id) : anteParentsFor(b.id, ci, lesions);
+    const parents = b.reverse
+      ? retroParentsFor(b.id)
+      : anteParentsFor(b.id, ci, lesions, layout);
     if (parents && parents.length) {
       const times: number[] = [];
       for (const pid of parents) {
         // Retrograde fascicle/bundle: prefer the tip Purkinje curve used by Kent
         let preferCurve: number | undefined;
-        if (b.reverse && pid === "purkinjeL") preferCurve = KENT_PURK_CURVE.accessory;
-        if (b.reverse && pid === "purkinjeR") preferCurve = KENT_PURK_CURVE.accessoryR;
-        const h = parentHandoffTime(pid, branches, lesions, seen, b, preferCurve);
+        if (b.reverse && pid === "purkinjeL") preferCurve = layout.kentPurk.accessory;
+        if (b.reverse && pid === "purkinjeR") preferCurve = layout.kentPurk.accessoryR;
+        const h = parentHandoffTime(pid, branches, lesions, seen, b, preferCurve, layout);
         if (h != null) times.push(h);
       }
       if (times.length) {
@@ -538,11 +650,11 @@ export function effectiveImpulseWindow(
     // NSR / BBB: preserve travel duration when handoff delays the start
     t1 = Math.max(b.t1, t0 + rawSpan);
     t1 = Math.min(t1, t0 + rawSpan * 1.35);
-    t1 = Math.max(t1, t0 + 0.04);
+    t1 = Math.max(t1, t0 + minSpan);
   }
   if (t1 > 0.995) {
     t1 = 0.995;
-    t0 = Math.min(t0, t1 - 0.04);
+    t0 = Math.min(t0, t1 - minSpan);
   }
   const result = { t0, t1 };
   if (topLevel) {
@@ -594,21 +706,6 @@ function ventCascadePaper(qFrac: number, cycleSec: number, opts?: { lDelay?: num
     { id: "lbbp", t0: qFrac + 0.045 * s + l, t1: qFrac + 0.1 * s + l, group: "fascicles" },
     { id: "purkinjeR", t0: qFrac + 0.06 * s + r, t1: qFrac + 0.14 * s + r, group: "purkinje" },
     { id: "purkinjeL", t0: qFrac + 0.06 * s + l, t1: qFrac + 0.15 * s + l, group: "purkinje" },
-  ];
-}
-
-/** His → bundles → Purkinje without AV (junctional / His escape) */
-function hpsCascade(q: number, opts?: { lDelay?: number; rDelay?: number }): BranchWindow[] {
-  const l = opts?.lDelay ?? 0;
-  const r = opts?.rDelay ?? 0;
-  return [
-    { id: "his", t0: q - 0.02, t1: q + 0.025, group: "ectopy" },
-    { id: "rbb", t0: q + r, t1: q + 0.07 + r, group: "bundles" },
-    { id: "lbb", t0: q + l, t1: q + 0.06 + l, group: "bundles" },
-    { id: "lbba", t0: q + 0.02 + l, t1: q + 0.12 + l, group: "fascicles" },
-    { id: "lbbp", t0: q + 0.02 + l, t1: q + 0.12 + l, group: "fascicles" },
-    { id: "purkinjeR", t0: q + 0.03 + r, t1: q + 0.14 + r, group: "purkinje" },
-    { id: "purkinjeL", t0: q + 0.03 + l, t1: q + 0.14 + l, group: "purkinje" },
   ];
 }
 
@@ -789,44 +886,18 @@ function av2iBranches(): BranchWindow[] {
     { p: 1.68, qrs: 1.68 + 0.36 },
     { p: 2.48, qrs: null },
   ];
-  const out: BranchWindow[] = [];
-  for (const e of abs) {
-    const p = e.p / CYCLE;
-    const qrs = e.qrs == null ? null : e.qrs / CYCLE;
-    out.push(...atrialAt(p));
-    out.push({
-      id: "av",
-      t0: p + 0.02 * (0.86 / CYCLE),
-      t1: qrs ?? p + 0.05 * (0.86 / CYCLE),
-      group: "av-delay",
-    });
-    if (qrs != null) out.push(...ventCascadePaper(qrs, CYCLE));
-  }
-  return out;
+  return abs.flatMap((e) => nsrPaperBeat({ pSec: e.p, rSec: e.qrs, block: "av" }, CYCLE));
 }
 
 function av2iiBranches(): BranchWindow[] {
+  // Must match sampleAv2ii (CYCLE 2.52 s) · infra-His drop
   const CYCLE = 2.52;
   const abs: { p: number; qrs: number | null }[] = [
     { p: 0.1, qrs: 0.1 + 0.18 },
     { p: 0.94, qrs: null },
     { p: 1.78, qrs: 1.78 + 0.18 },
   ];
-  const out: BranchWindow[] = [];
-  const s = 0.86 / CYCLE;
-  for (const e of abs) {
-    const p = e.p / CYCLE;
-    const qrs = e.qrs == null ? null : e.qrs / CYCLE;
-    out.push(...atrialAt(p));
-    if (qrs != null) {
-      out.push({ id: "av", t0: p + 0.015 * s, t1: qrs - 0.01 * s, group: "av-delay" });
-      out.push(...ventCascadePaper(qrs, CYCLE));
-    } else {
-      out.push({ id: "av", t0: p + 0.015 * s, t1: p + 0.05 * s, group: "av-delay" });
-      out.push({ id: "his", t0: p + 0.04 * s, t1: p + 0.07 * s, group: "his" });
-    }
-  }
-  return out;
+  return abs.flatMap((e) => nsrPaperBeat({ pSec: e.p, rSec: e.qrs, block: "his" }, CYCLE));
 }
 
 /** Fixed-ratio 2:1 — must match sampleAv21 (CYCLE 1.6 s) */
@@ -836,21 +907,7 @@ function av21Branches(): BranchWindow[] {
     { p: 0.08, qrs: 0.08 + 0.18 },
     { p: 0.88, qrs: null },
   ];
-  const out: BranchWindow[] = [];
-  const s = 0.86 / CYCLE;
-  for (const e of abs) {
-    const p = e.p / CYCLE;
-    const qrs = e.qrs == null ? null : e.qrs / CYCLE;
-    out.push(...atrialAt(p));
-    out.push({
-      id: "av",
-      t0: p + 0.02 * s,
-      t1: qrs ?? p + 0.05 * s,
-      group: "av-delay",
-    });
-    if (qrs != null) out.push(...ventCascadePaper(qrs, CYCLE));
-  }
-  return out;
+  return abs.flatMap((e) => nsrPaperBeat({ pSec: e.p, rSec: e.qrs, block: "av" }, CYCLE));
 }
 
 /** High-grade 3:1 — must match sampleAv31 (CYCLE 2.4 s) */
@@ -861,21 +918,7 @@ function av31Branches(): BranchWindow[] {
     { p: 0.88, qrs: null },
     { p: 1.68, qrs: null },
   ];
-  const out: BranchWindow[] = [];
-  const s = 0.86 / CYCLE;
-  for (const e of abs) {
-    const p = e.p / CYCLE;
-    const qrs = e.qrs == null ? null : e.qrs / CYCLE;
-    out.push(...atrialAt(p));
-    out.push({
-      id: "av",
-      t0: p + 0.02 * s,
-      t1: qrs ?? p + 0.05 * s,
-      group: "av-delay",
-    });
-    if (qrs != null) out.push(...ventCascadePaper(qrs, CYCLE));
-  }
-  return out;
+  return abs.flatMap((e) => nsrPaperBeat({ pSec: e.p, rSec: e.qrs, block: "av" }, CYCLE));
 }
 
 function atrialHisBase(): BranchWindow[] {
@@ -938,19 +981,15 @@ export function branchesFromBundleBlocks(blocks: Iterable<BundleBlockId>): Branc
   }
 
   if (pattern === "lafb") {
-    // LAF silent — LPF + RBB conduct; anterior LV via myocardium from intact seeds
+    // LAF silent — LPF + RBB conduct; anterior LV via myocardium from intact seeds.
+    // Intact LV Purkinje (LPF + septal) is selected at impulse time by fascicle fan.
     return [
       ...atrialHisBase(),
       { id: "rbb", t0: 0.31, t1: 0.4, group: "bundles" },
       { id: "lbb", t0: 0.31, t1: 0.36, group: "bundles" },
       { id: "lbbp", t0: 0.33, t1: 0.42, group: "fascicles" },
       { id: "purkinjeR", t0: 0.36, t1: 0.46, group: "purkinje" },
-      // Main LV Purkinje only (LPF curves 3–6); anterior LAF rays stay dark
-      { id: "purkinjeL", t0: 0.35, t1: 0.46, group: "purkinje", curveIndex: 3 },
-      { id: "purkinjeL", t0: 0.35, t1: 0.46, group: "purkinje", curveIndex: 4 },
-      { id: "purkinjeL", t0: 0.35, t1: 0.46, group: "purkinje", curveIndex: 5 },
-      { id: "purkinjeL", t0: 0.35, t1: 0.46, group: "purkinje", curveIndex: 6 },
-      { id: "purkinjeL", t0: 0.35, t1: 0.44, group: "purkinje", curveIndex: 7 },
+      { id: "purkinjeL", t0: 0.35, t1: 0.46, group: "purkinje" },
     ];
   }
 
@@ -962,10 +1001,7 @@ export function branchesFromBundleBlocks(blocks: Iterable<BundleBlockId>): Branc
       { id: "lbb", t0: 0.31, t1: 0.36, group: "bundles" },
       { id: "lbba", t0: 0.33, t1: 0.42, group: "fascicles" },
       { id: "purkinjeR", t0: 0.36, t1: 0.46, group: "purkinje" },
-      { id: "purkinjeL", t0: 0.35, t1: 0.46, group: "purkinje", curveIndex: 0 },
-      { id: "purkinjeL", t0: 0.35, t1: 0.46, group: "purkinje", curveIndex: 1 },
-      { id: "purkinjeL", t0: 0.35, t1: 0.46, group: "purkinje", curveIndex: 2 },
-      { id: "purkinjeL", t0: 0.35, t1: 0.44, group: "purkinje", curveIndex: 7 },
+      { id: "purkinjeL", t0: 0.35, t1: 0.46, group: "purkinje" },
     ];
   }
 
@@ -975,11 +1011,7 @@ export function branchesFromBundleBlocks(blocks: Iterable<BundleBlockId>): Branc
       ...atrialHisBase(),
       { id: "lbb", t0: 0.3, t1: 0.36, group: "bundles" },
       { id: "lbbp", t0: 0.32, t1: 0.42, group: "fascicles" },
-      { id: "purkinjeL", t0: 0.34, t1: 0.46, group: "purkinje", curveIndex: 3 },
-      { id: "purkinjeL", t0: 0.34, t1: 0.46, group: "purkinje", curveIndex: 4 },
-      { id: "purkinjeL", t0: 0.34, t1: 0.46, group: "purkinje", curveIndex: 5 },
-      { id: "purkinjeL", t0: 0.34, t1: 0.46, group: "purkinje", curveIndex: 6 },
-      { id: "purkinjeL", t0: 0.34, t1: 0.44, group: "purkinje", curveIndex: 7 },
+      { id: "purkinjeL", t0: 0.34, t1: 0.46, group: "purkinje" },
     ];
   }
 
@@ -988,10 +1020,7 @@ export function branchesFromBundleBlocks(blocks: Iterable<BundleBlockId>): Branc
     ...atrialHisBase(),
     { id: "lbb", t0: 0.3, t1: 0.36, group: "bundles" },
     { id: "lbba", t0: 0.32, t1: 0.42, group: "fascicles" },
-    { id: "purkinjeL", t0: 0.34, t1: 0.46, group: "purkinje", curveIndex: 0 },
-    { id: "purkinjeL", t0: 0.34, t1: 0.46, group: "purkinje", curveIndex: 1 },
-    { id: "purkinjeL", t0: 0.34, t1: 0.46, group: "purkinje", curveIndex: 2 },
-    { id: "purkinjeL", t0: 0.34, t1: 0.44, group: "purkinje", curveIndex: 7 },
+    { id: "purkinjeL", t0: 0.34, t1: 0.46, group: "purkinje" },
   ];
 }
 
@@ -1017,39 +1046,53 @@ function buildBranchesForFinding(finding: FindingId | string | undefined): Branc
   const base = NSR_BRANCHES.map((b) => ({ ...b }));
 
   if (finding === "avnrtTypical" || finding === "avnrt") {
-    // Typical slow–fast: anterograde slow → His–Purkinje; retrograde fast → atria
-    // Overlap limbs so the field never goes dark at dual-pathway handoffs.
+    // Typical slow–fast as one closed circuit: the slow limb (AH ≈ 250 ms) delivers
+    // to the lower turnaround at His onset; from there the fast limb (HA ≈ 80 ms)
+    // races back up while His–Purkinje fires, reaching the atrium at the retrograde
+    // P just after the QRS. Arrival at the top re-enters the slow limb at once, so
+    // the slow wave wraps the cycle boundary (split by u0/u1 on the same curve).
+    const turnTop = 0.38;
+    const turnBottom = 0.14;
+    const slowSplitU = (1 - turnTop) / (1 - turnTop + turnBottom);
     return [
-      { id: "avnrtSlow", t0: 0.0, t1: 0.2, group: "avnrt" },
+      { id: "avnrtSlow", t0: turnTop, t1: 1, group: "avnrt", u0: 0, u1: slowSplitU },
+      { id: "avnrtSlow", t0: 0, t1: turnBottom, group: "avnrt", u0: slowSplitU, u1: 1 },
       { id: "av", t0: 0.1, t1: 0.2, group: "av-delay" },
-      { id: "his", t0: 0.14, t1: 0.24, group: "his" },
+      { id: "his", t0: turnBottom, t1: 0.24, group: "his" },
       { id: "rbb", t0: 0.18, t1: 0.32, group: "bundles" },
       { id: "lbb", t0: 0.18, t1: 0.3, group: "bundles" },
       { id: "lbba", t0: 0.2, t1: 0.32, group: "fascicles" },
       { id: "lbbp", t0: 0.2, t1: 0.32, group: "fascicles" },
       { id: "purkinjeR", t0: 0.22, t1: 0.36, group: "purkinje" },
       { id: "purkinjeL", t0: 0.22, t1: 0.36, group: "purkinje" },
-      { id: "avnrtFast", t0: 0.16, t1: 0.38, group: "avnrt", reverse: true },
-      { id: "internodal", t0: 0.26, t1: 0.48, group: "atrial", reverse: true },
-      { id: "sa", t0: 0.34, t1: 0.5, group: "pacemaker", reverse: true },
+      { id: "avnrtFast", t0: turnBottom, t1: turnTop, group: "avnrt", reverse: true },
+      { id: "internodal", t0: 0.36, t1: 0.56, group: "atrial", reverse: true },
+      { id: "sa", t0: 0.44, t1: 0.6, group: "pacemaker", reverse: true },
     ];
   }
 
   if (finding === "avnrtAtypical") {
-    // Fast–slow: anterograde fast → His–Purkinje; retrograde slow → atria (long RP)
+    // Fast–slow as one closed circuit: from the lower turnaround at His onset the
+    // slow limb climbs retrograde (HA ≈ 220 ms) to the late inverted P; the
+    // atrium then feeds the fast limb (AH ≈ 120 ms) back down to the next His.
+    const turnBottom = 0.12;
+    const turnTop = 0.7;
+    const fastStart = 0.72;
+    const fastSplitU = (1 - fastStart) / (1 - fastStart + turnBottom);
     return [
-      { id: "avnrtFast", t0: 0.0, t1: 0.16, group: "avnrt" },
-      { id: "av", t0: 0.08, t1: 0.18, group: "av-delay" },
-      { id: "his", t0: 0.12, t1: 0.22, group: "his" },
+      { id: "avnrtFast", t0: fastStart, t1: 1, group: "avnrt", u0: 0, u1: fastSplitU },
+      { id: "avnrtFast", t0: 0, t1: turnBottom, group: "avnrt", u0: fastSplitU, u1: 1 },
+      { id: "av", t0: 0.06, t1: 0.16, group: "av-delay" },
+      { id: "his", t0: turnBottom, t1: 0.22, group: "his" },
       { id: "rbb", t0: 0.16, t1: 0.3, group: "bundles" },
       { id: "lbb", t0: 0.16, t1: 0.28, group: "bundles" },
       { id: "lbba", t0: 0.18, t1: 0.3, group: "fascicles" },
       { id: "lbbp", t0: 0.18, t1: 0.3, group: "fascicles" },
       { id: "purkinjeR", t0: 0.2, t1: 0.34, group: "purkinje" },
       { id: "purkinjeL", t0: 0.2, t1: 0.34, group: "purkinje" },
-      { id: "avnrtSlow", t0: 0.24, t1: 0.58, group: "avnrt", reverse: true },
-      { id: "internodal", t0: 0.4, t1: 0.68, group: "atrial", reverse: true },
-      { id: "sa", t0: 0.5, t1: 0.7, group: "pacemaker", reverse: true },
+      { id: "avnrtSlow", t0: turnBottom, t1: turnTop, group: "avnrt", reverse: true },
+      { id: "internodal", t0: 0.66, t1: 0.86, group: "atrial", reverse: true },
+      { id: "sa", t0: 0.74, t1: 0.9, group: "pacemaker", reverse: true },
     ];
   }
 
@@ -1106,83 +1149,76 @@ function buildBranchesForFinding(finding: FindingId | string | undefined): Branc
   if (finding === "rbbbLpfb") return branchesFromBundleBlocks(["rbb", "lbbp"]);
 
   if (finding === "pacedVentricular") {
-    // Spike then ~60 ms latency, then myocardial capture (matches samplePacedVentricular)
+    // Spike at 0.18 then immediate myocardial capture (matches samplePacedVentricular)
     return [
-      { id: "purkinjeR", t0: 0.36, t1: 0.54, group: "ectopy" },
-      { id: "rbb", t0: 0.38, t1: 0.52, group: "ectopy", reverse: true },
-      { id: "purkinjeL", t0: 0.44, t1: 0.6, group: "ectopy" },
-      { id: "lbb", t0: 0.46, t1: 0.58, group: "ectopy", reverse: true, u0: 0.4 },
+      { id: "purkinjeR", t0: 0.255, t1: 0.435, group: "ectopy" },
+      { id: "rbb", t0: 0.275, t1: 0.415, group: "ectopy", reverse: true },
+      { id: "purkinjeL", t0: 0.335, t1: 0.495, group: "ectopy" },
+      { id: "lbb", t0: 0.355, t1: 0.475, group: "ectopy", reverse: true, u0: 0.4 },
     ];
   }
   if (finding === "pacedDual") {
     // A spike · captured P · AV delay · V spike · captured QRS
     return [
-      { id: "internodal", t0: 0.14, t1: 0.3, group: "atrial" },
-      { id: "av", t0: 0.22, t1: 0.32, group: "av-delay" },
-      { id: "purkinjeR", t0: 0.46, t1: 0.64, group: "ectopy" },
-      { id: "rbb", t0: 0.48, t1: 0.6, group: "ectopy", reverse: true },
-      { id: "purkinjeL", t0: 0.52, t1: 0.66, group: "ectopy" },
+      { id: "av", t0: 0.22, t1: 0.3, group: "av-delay" },
+      { id: "purkinjeR", t0: 0.355, t1: 0.535, group: "ectopy" },
+      { id: "rbb", t0: 0.375, t1: 0.495, group: "ectopy", reverse: true },
+      { id: "purkinjeL", t0: 0.415, t1: 0.555, group: "ectopy" },
     ];
   }
   if (finding === "pacedRvSeptal") {
     return [
-      { id: "internodal", t0: 0.14, t1: 0.3, group: "atrial" },
-      { id: "av", t0: 0.22, t1: 0.32, group: "av-delay" },
-      { id: "purkinjeR", t0: 0.44, t1: 0.6, group: "ectopy" },
-      { id: "rbb", t0: 0.45, t1: 0.58, group: "ectopy", reverse: true, u0: 0.35 },
-      { id: "purkinjeL", t0: 0.48, t1: 0.62, group: "ectopy" },
-      { id: "lbb", t0: 0.5, t1: 0.62, group: "ectopy", reverse: true, u0: 0.45 },
+      { id: "av", t0: 0.22, t1: 0.3, group: "av-delay" },
+      { id: "purkinjeR", t0: 0.355, t1: 0.515, group: "ectopy" },
+      { id: "rbb", t0: 0.365, t1: 0.495, group: "ectopy", reverse: true, u0: 0.35 },
+      { id: "purkinjeL", t0: 0.395, t1: 0.535, group: "ectopy" },
+      { id: "lbb", t0: 0.415, t1: 0.535, group: "ectopy", reverse: true, u0: 0.45 },
     ];
   }
   if (finding === "pacedRvot") {
     return [
-      { id: "internodal", t0: 0.14, t1: 0.3, group: "atrial" },
-      { id: "av", t0: 0.22, t1: 0.32, group: "av-delay" },
-      { id: "rbb", t0: 0.44, t1: 0.58, group: "ectopy", reverse: true, u0: 0.15 },
-      { id: "purkinjeR", t0: 0.46, t1: 0.62, group: "ectopy" },
-      { id: "purkinjeL", t0: 0.52, t1: 0.68, group: "ectopy" },
-      { id: "lbb", t0: 0.54, t1: 0.66, group: "ectopy", reverse: true, u0: 0.5 },
+      { id: "av", t0: 0.22, t1: 0.3, group: "av-delay" },
+      { id: "rbb", t0: 0.355, t1: 0.495, group: "ectopy", reverse: true, u0: 0.15 },
+      { id: "purkinjeR", t0: 0.375, t1: 0.535, group: "ectopy" },
+      { id: "purkinjeL", t0: 0.435, t1: 0.595, group: "ectopy" },
+      { id: "lbb", t0: 0.455, t1: 0.575, group: "ectopy", reverse: true, u0: 0.5 },
     ];
   }
   if (finding === "pacedHis") {
     return [
-      { id: "internodal", t0: 0.14, t1: 0.3, group: "atrial" },
-      { id: "av", t0: 0.22, t1: 0.32, group: "av-delay" },
-      { id: "his", t0: 0.36, t1: 0.46, group: "his" },
-      { id: "rbb", t0: 0.42, t1: 0.56, group: "bundles" },
-      { id: "lbb", t0: 0.42, t1: 0.56, group: "bundles" },
-      { id: "lbba", t0: 0.44, t1: 0.58, group: "fascicles" },
-      { id: "lbbp", t0: 0.44, t1: 0.58, group: "fascicles" },
-      { id: "purkinjeR", t0: 0.46, t1: 0.6, group: "purkinje" },
-      { id: "purkinjeL", t0: 0.46, t1: 0.6, group: "purkinje" },
+      { id: "av", t0: 0.22, t1: 0.3, group: "av-delay" },
+      { id: "his", t0: 0.335, t1: 0.435, group: "his" },
+      { id: "rbb", t0: 0.395, t1: 0.535, group: "bundles" },
+      { id: "lbb", t0: 0.395, t1: 0.535, group: "bundles" },
+      { id: "lbba", t0: 0.415, t1: 0.555, group: "fascicles" },
+      { id: "lbbp", t0: 0.415, t1: 0.555, group: "fascicles" },
+      { id: "purkinjeR", t0: 0.435, t1: 0.575, group: "purkinje" },
+      { id: "purkinjeL", t0: 0.435, t1: 0.575, group: "purkinje" },
     ];
   }
   if (finding === "pacedLbap") {
     return [
-      { id: "internodal", t0: 0.14, t1: 0.3, group: "atrial" },
-      { id: "av", t0: 0.22, t1: 0.32, group: "av-delay" },
-      { id: "lbb", t0: 0.42, t1: 0.56, group: "ectopy", u0: 0.35 },
-      { id: "lbba", t0: 0.44, t1: 0.58, group: "fascicles" },
-      { id: "lbbp", t0: 0.44, t1: 0.58, group: "fascicles" },
-      { id: "purkinjeL", t0: 0.46, t1: 0.6, group: "purkinje" },
-      { id: "his", t0: 0.44, t1: 0.52, group: "his", reverse: true },
-      { id: "rbb", t0: 0.48, t1: 0.6, group: "bundles" },
-      { id: "purkinjeR", t0: 0.5, t1: 0.62, group: "purkinje" },
+      { id: "av", t0: 0.22, t1: 0.3, group: "av-delay" },
+      { id: "lbb", t0: 0.37, t1: 0.51, group: "ectopy", u0: 0.35 },
+      { id: "lbba", t0: 0.39, t1: 0.53, group: "fascicles" },
+      { id: "lbbp", t0: 0.39, t1: 0.53, group: "fascicles" },
+      { id: "purkinjeL", t0: 0.41, t1: 0.55, group: "purkinje" },
+      { id: "his", t0: 0.39, t1: 0.47, group: "his", reverse: true },
+      { id: "rbb", t0: 0.43, t1: 0.55, group: "bundles" },
+      { id: "purkinjeR", t0: 0.45, t1: 0.57, group: "purkinje" },
     ];
   }
   if (finding === "pacedBiv") {
     return [
-      { id: "internodal", t0: 0.14, t1: 0.3, group: "atrial" },
-      { id: "av", t0: 0.22, t1: 0.32, group: "av-delay" },
-      { id: "purkinjeR", t0: 0.44, t1: 0.62, group: "ectopy" },
-      { id: "purkinjeL", t0: 0.44, t1: 0.62, group: "ectopy" },
-      { id: "rbb", t0: 0.46, t1: 0.58, group: "ectopy", reverse: true },
-      { id: "lbb", t0: 0.46, t1: 0.58, group: "ectopy", reverse: true },
+      { id: "av", t0: 0.22, t1: 0.3, group: "av-delay" },
+      { id: "purkinjeR", t0: 0.355, t1: 0.535, group: "ectopy" },
+      { id: "purkinjeL", t0: 0.355, t1: 0.535, group: "ectopy" },
+      { id: "rbb", t0: 0.375, t1: 0.495, group: "ectopy", reverse: true },
+      { id: "lbb", t0: 0.375, t1: 0.495, group: "ectopy", reverse: true },
     ];
   }
   if (finding === "pacedAtrial") {
     return [
-      { id: "internodal", t0: 0.14, t1: 0.32, group: "atrial" },
       { id: "av", t0: 0.24, t1: 0.36, group: "av-delay" },
       { id: "his", t0: 0.34, t1: 0.42, group: "his" },
       { id: "rbb", t0: 0.38, t1: 0.52, group: "bundles" },
@@ -1219,67 +1255,35 @@ function buildBranchesForFinding(finding: FindingId | string | undefined): Branc
   if (finding === "av3Junctional") {
     // Supra-His complete block · narrow junctional / His escape (CYCLE 2.67 s)
     const CYCLE = 2.67;
-    const atr = [0.1, 0.77, 1.43, 2.1].map((s) => s / CYCLE);
-    const esc = [0.45, 1.78].map((s) => s / CYCLE);
-    const out: BranchWindow[] = [];
-    for (const p of atr) out.push(...atrialAt(p));
-    for (const q of esc) out.push(...hpsCascade(q));
-    return out;
+    return [
+      ...[0.1, 0.77, 1.43, 2.1].flatMap((p) => nsrPaperBeat({ pSec: p, block: "av" }, CYCLE)),
+      ...[0.45, 1.78].flatMap((r) => nsrPaperBeat({ rSec: r }, CYCLE)),
+    ];
   }
   if (finding === "av3") {
-    // Infra-His complete block · wide ventricular escape (CYCLE 3.33 s)
-    const CYCLE = 3.33;
-    const atr = [0.12, 0.78, 1.45, 2.11, 2.78].map((s) => s / CYCLE);
-    const esc = [0.5, 2.17].map((s) => s / CYCLE);
-    const out: BranchWindow[] = [];
-    for (const p of atr) out.push(...atrialAt(p));
+    // Infra-His complete block · wide ventricular escape (CYCLE 3.33 s).
     // Ventricular escape is myocardial and centrifugal. Do not invent a
     // simultaneous bilateral Purkinje cascade; the focus owns each wide QRS.
-    void esc;
-    return out;
+    const CYCLE = 3.33;
+    return [0.12, 0.78, 1.45, 2.11, 2.78].flatMap((p) =>
+      nsrPaperBeat({ pSec: p, block: "his" }, CYCLE),
+    );
   }
   if (finding === "vfCoarse" || finding === "vfFine") return [];
-  if (finding === "vt") {
-    return [
-      { id: "purkinjeL", t0: 0.12, t1: 0.55, group: "ectopy" },
-      { id: "purkinjeR", t0: 0.14, t1: 0.55, group: "ectopy" },
-    ];
-  }
-  if (finding === "vtMonoLbbb") {
-    // Exit toward RV → LBBB morphology
-    return [
-      { id: "rbb", t0: 0.1, t1: 0.45, group: "ectopy" },
-      { id: "purkinjeR", t0: 0.12, t1: 0.55, group: "ectopy" },
-      { id: "purkinjeL", t0: 0.28, t1: 0.52, group: "ectopy" },
-    ];
-  }
-  if (finding === "vtMonoRbbb") {
-    return [
-      { id: "lbb", t0: 0.1, t1: 0.45, group: "ectopy" },
-      { id: "purkinjeL", t0: 0.12, t1: 0.55, group: "ectopy" },
-      { id: "purkinjeR", t0: 0.28, t1: 0.52, group: "ectopy" },
-    ];
-  }
+  // Polymorphic / TdP: pure myocardial chaos — no His–Purkinje cascade.
   if (finding === "vtPoly" || finding === "torsades") {
-    const beats = [0.08, 0.24, 0.41, 0.57, 0.74, 0.9];
-    const out: BranchWindow[] = [];
-    for (let i = 0; i < beats.length; i++) {
-      const q = beats[i]!;
-      const left = i % 2 === 0;
-      out.push({
-        id: left ? "purkinjeL" : "purkinjeR",
-        t0: Math.max(0, q - 0.03),
-        t1: Math.min(1, q + 0.1),
-        group: "ectopy",
-      });
-      out.push({
-        id: left ? "lbb" : "rbb",
-        t0: Math.max(0, q - 0.02),
-        t1: Math.min(1, q + 0.08),
-        group: "ectopy",
-      });
-    }
-    return out;
+    return [];
+  }
+  // Monomorphic VT strip: myocardial focus most beats; capture / fusion use
+  // top-down His–Purkinje (and atrial entry) so the model matches the paper.
+  if (findingIsMonoVt(finding)) {
+    // Dissociated P waves stay atrial; the P that captures (or fuses) conducts and
+    // its His–Purkinje cascade rides that QRS.
+    const CYCLE = VT_STRIP_CYCLE_SEC;
+    return VT_STRIP_P_SEC.flatMap((pSec) => {
+      const conducted = VT_STRIP_BEATS.find((b) => b.pSec === pSec);
+      return nsrPaperBeat({ pSec, rSec: conducted?.qSec ?? null }, CYCLE);
+    });
   }
   if (finding === "failureToCapture") {
     // Spikes without capture stay dark; only the capturing beat lights ventricles
@@ -1420,6 +1424,8 @@ export type ActiveFront = {
   curveIndex?: number;
   /** True while holding at the distal tip after t1 (junction linger) */
   tipHold?: boolean;
+  /** Tube radius of this branch at the impulse (thinner as it tapers and splits). */
+  radius?: number;
 };
 
 /** Map EKG cycle mark → expected conduction groups */
@@ -1503,6 +1509,7 @@ export function refractoryGlow(
   curveIndex?: number,
   lesionIds?: Iterable<SegmentId>,
   cycleSec = 0.86,
+  curveLayout?: PathwayCurveLayout,
 ): number {
   const t = ((tCycle % 1) + 1) % 1;
   let best = 0;
@@ -1510,7 +1517,14 @@ export function refractoryGlow(
   for (const b of branchesBySegment(branches).get(id) ?? []) {
     if (b.curveIndex != null && curveIndex != null && b.curveIndex !== curveIndex) continue;
 
-    const win = effectiveImpulseWindow(b, branches, lesionIds, curveIndex ?? b.curveIndex);
+    const win = effectiveImpulseWindow(
+      b,
+      branches,
+      lesionIds,
+      curveIndex ?? b.curveIndex,
+      undefined,
+      curveLayout,
+    );
     if (!win) continue;
 
     if (t >= win.t0 && t <= win.t1) {

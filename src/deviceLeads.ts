@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { anatomicPaceLeadRoute } from "./anatomicHeart";
 
 export type DeviceLeadId = "ra" | "rvApex" | "rvSeptal" | "rvOt" | "his" | "lbap" | "lvCs";
 
@@ -20,50 +21,22 @@ export type DeviceLeadsView = {
   getMode: () => DeviceLeadMode;
 };
 
-/**
- * Pace-lead geometry in the same patient frame as conductionAnatomy
- * (+X left, +Y superior, +Z anterior). Tip / route anchors track current
- * SA · SVC–RA · CS ostium · RBB apex · LBB origin landmarks.
- *
- * Leads enter through the SVC–RA orifice lumen. SA sits on the lateral rim
- * of that ring — keep routes medial/anterior of SA and clear of internodal tracts.
- */
-const SVC_SUP: [number, number, number] = [-0.44, 1.05, 0.08];
-/** Orifice lumen biased anterior-medial — same ring as SVC–RA guide, away from SA. */
-const SVC_RA_LUMEN: [number, number, number] = [-0.42, 0.66, 0.22];
-/** Through tricuspid orifice toward RV (matches TA guide center). */
-const TV_ORIFICE: [number, number, number] = [-0.3, -0.03, 0.08];
-const CS_OST: [number, number, number] = [-0.06, -0.01, -0.16];
-
 type LeadSpec = {
   label: string;
   /** Full hover title */
   name: string;
   detail: string;
   color: number;
-  /** Distal electrode (endocardial / CS tip). */
-  tip: [number, number, number];
-  /** Catheter course from SVC entry → tip. */
-  path: [number, number, number][];
 };
 
+/** Route geometry comes from the anatomic heart (SVC → RA → TV / CS → tip). */
 const LEADS: Record<DeviceLeadId, LeadSpec> = {
   // RA appendage — amber-orange, not SA gold (#f0c040)
   ra: {
     label: "RA",
     name: "RA lead · appendage",
-    detail: "Atrial pace/sense · SVC → SVC–RA junction → appendage",
+    detail: "Atrial pace/sense · SVC → RA → appendage",
     color: 0xff8a1a,
-    tip: [-0.36, 0.4, 0.52],
-    path: [
-      SVC_SUP,
-      [-0.45, 0.82, 0.14],
-      SVC_RA_LUMEN, // through grey SVC–RA orifice, clear of lateral SA
-      // Swing anterior before internodal fan (~[-0.38, 0.52, 0.32])
-      [-0.34, 0.54, 0.4],
-      [-0.35, 0.45, 0.5],
-      [-0.36, 0.4, 0.52],
-    ],
   },
   // RV apical — indigo, not RBB cyan (#5ec8ff)
   rvApex: {
@@ -71,74 +44,24 @@ const LEADS: Record<DeviceLeadId, LeadSpec> = {
     name: "RV lead · apex",
     detail: "Ventricular pace/sense · SVC → RA → TV → RV apex",
     color: 0x4361ee,
-    tip: [-0.28, -1.06, 0.26],
-    path: [
-      SVC_SUP,
-      [-0.45, 0.82, 0.14],
-      SVC_RA_LUMEN, // junction lumen, clear of lateral SA
-      // RA cavity anterior of middle/anterior internodal fan
-      [-0.3, 0.38, 0.18],
-      [-0.26, 0.12, 0.14],
-      [-0.22, -0.02, 0.1], // TV orifice, slightly anterior
-      // RV free-wall side of RBB (RBB_MID ~[-0.08, -0.55, 0.18])
-      [-0.3, -0.42, 0.26],
-      [-0.3, -0.78, 0.3],
-      [-0.28, -1.06, 0.26],
-    ],
   },
-  // Mid-RV septum — myocardial capture on right septal face
   rvSeptal: {
     label: "RVs",
     name: "RV lead · mid septum",
     detail: "Septal RV pace · myocardial capture near right septal face",
     color: 0x4895ef,
-    tip: [-0.06, -0.42, 0.02],
-    path: [
-      SVC_SUP,
-      [-0.45, 0.82, 0.14],
-      SVC_RA_LUMEN,
-      [-0.3, 0.38, 0.16],
-      [-0.24, 0.1, 0.1],
-      TV_ORIFICE,
-      [-0.14, -0.28, 0.06],
-      [-0.06, -0.42, 0.02],
-    ],
   },
-  // RVOT — outflow tract
   rvOt: {
     label: "RVOT",
     name: "RV lead · outflow tract",
     detail: "RVOT pace · superior septal / free-wall outflow",
     color: 0x4cc9f0,
-    // Tip on ventricular side of AV plane (field lattice splits at planeY)
-    tip: [-0.2, -0.12, 0.38],
-    path: [
-      SVC_SUP,
-      [-0.45, 0.82, 0.14],
-      SVC_RA_LUMEN,
-      [-0.3, 0.38, 0.18],
-      [-0.24, 0.12, 0.22],
-      TV_ORIFICE,
-      [-0.2, -0.08, 0.28],
-      [-0.2, -0.12, 0.38],
-    ],
   },
-  // His-bundle pacing — conduction tissue capture
   his: {
     label: "His",
     name: "His-bundle lead",
-    detail: "Selective / nonselective His capture · penetrating His",
+    detail: "Selective / nonselective His capture · septal tricuspid annulus",
     color: 0x9b5de5,
-    tip: [0.04, -0.12, -0.06],
-    path: [
-      SVC_SUP,
-      [-0.45, 0.82, 0.14],
-      SVC_RA_LUMEN,
-      [-0.3, 0.38, 0.14],
-      [-0.18, 0.12, 0.04],
-      [-0.06, 0.04, -0.06],
-      [0.04, -0.12, -0.06],
-    ],
   },
   // LBAP — violet, not LBB green (#6ae0a8)
   lbap: {
@@ -146,41 +69,12 @@ const LEADS: Record<DeviceLeadId, LeadSpec> = {
     name: "LBAP lead · left bundle area",
     detail: "Conduction-system pace · deep septal / LBB capture",
     color: 0xb517ff,
-    tip: [0.2, -0.42, 0.0],
-    path: [
-      SVC_SUP,
-      [-0.45, 0.82, 0.14],
-      SVC_RA_LUMEN,
-      [-0.3, 0.38, 0.16],
-      [-0.24, 0.1, 0.1],
-      TV_ORIFICE,
-      [-0.04, -0.22, 0.02],
-      [0.05, -0.28, -0.04],
-      [0.2, -0.42, 0.0],
-    ],
   },
-  // CS LV — tip on LV lateral endocardium (field capture); route via CS
   lvCs: {
     label: "LV",
-    name: "LV lead · CS → LV endocardium",
-    detail: "CRT LV pace · coronary sinus to posterolateral LV endocardium",
+    name: "LV lead · coronary sinus",
+    detail: "CRT LV pace · coronary sinus to a lateral LV vein",
     color: 0xff006e,
-    // More cavity-ward than epi free-wall so capture sits on endocardium
-    tip: [0.34, -0.52, -0.16],
-    path: [
-      SVC_SUP,
-      [-0.45, 0.82, 0.14],
-      SVC_RA_LUMEN,
-      // Mid RA cavity — anterior/lateral of internodal → CS
-      [-0.3, 0.36, 0.14],
-      [-0.22, 0.14, 0.02],
-      // Enter CS ostium from RA side (AV / Thorel sit more septal at ~[0, 0.02, -0.12])
-      [-0.1, 0.02, -0.14],
-      CS_OST,
-      [0.12, -0.14, -0.2],
-      [0.24, -0.32, -0.18],
-      [0.34, -0.52, -0.16],
-    ],
   },
 };
 
@@ -197,7 +91,7 @@ const MODE_LEADS: Record<DeviceLeadMode, DeviceLeadId[]> = {
 };
 
 export function deviceLeadTip(id: DeviceLeadId): [number, number, number] {
-  const t = LEADS[id].tip;
+  const t = anatomicPaceLeadRoute(id).tip;
   return [t[0], t[1], t[2]];
 }
 
@@ -232,18 +126,19 @@ function tagDeviceLeadMesh(mesh: THREE.Mesh, id: DeviceLeadId, spec: LeadSpec): 
 
 function makeLead(id: DeviceLeadId): THREE.Group {
   const spec = LEADS[id];
+  const route = anatomicPaceLeadRoute(id);
   const g = new THREE.Group();
   g.name = `device-${id}`;
   g.userData.deviceLeadId = id;
 
   const curve = new THREE.CatmullRomCurve3(
-    spec.path.map(([x, y, z]) => new THREE.Vector3(x, y, z)),
+    route.path.map(([x, y, z]) => new THREE.Vector3(x, y, z)),
     false,
     "centripetal",
     0.5,
   );
   const wire = new THREE.Mesh(
-    new THREE.TubeGeometry(curve, Math.max(32, spec.path.length * 12), 0.012, 6, false),
+    new THREE.TubeGeometry(curve, Math.max(32, route.path.length * 12), 0.012, 6, false),
     new THREE.MeshStandardMaterial({
       color: 0xc8d0d8,
       metalness: 0.7,
@@ -264,7 +159,7 @@ function makeLead(id: DeviceLeadId): THREE.Group {
     roughness: 0.35,
   });
   const tip = new THREE.Mesh(new THREE.SphereGeometry(0.048, 14, 12), tipMat);
-  tip.position.set(...spec.tip);
+  tip.position.set(...route.tip);
   tip.name = `device-tip-${id}`;
   tagDeviceLeadMesh(tip, id, spec);
   g.add(tip);
@@ -288,7 +183,7 @@ function makeLead(id: DeviceLeadId): THREE.Group {
     }),
   );
   sprite.scale.set(0.32, 0.12, 1);
-  sprite.position.set(spec.tip[0] + 0.08, spec.tip[1] + 0.1, spec.tip[2] + 0.08);
+  sprite.position.set(route.tip[0] + 0.08, route.tip[1] + 0.1, route.tip[2] + 0.08);
   g.add(sprite);
 
   g.visible = false;

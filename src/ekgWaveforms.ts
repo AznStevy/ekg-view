@@ -1,6 +1,9 @@
 import type { FindingId, SegmentId } from "./findings";
 import {
   buildPvcSchedule,
+  VT_STRIP_BEATS,
+  VT_STRIP_CYCLE_SEC,
+  VT_STRIP_P_SEC,
   type EctopySiteId,
   type PvcPatternId,
 } from "./ectopyFocus";
@@ -329,13 +332,21 @@ function paceSpike(t: number, mu: number, amp = 0.55): Record<LeadId, number> {
   return scaleLeads(spike, w);
 }
 
-/** RV-apical / LBBB-like paced QRS — width tracks LAT map when available */
+/** RV apex: LBBB-like with a left superior axis (QS / deep S inferiorly and in V1). */
+const RV_APICAL_AXIS = { x: 0.55, y: -0.75, z: -0.85 };
+/** Mid-septal RV: LBBB-like but with a near-normal frontal axis. */
+const RV_SEPTAL_AXIS = { x: 0.95, y: 0.1, z: -0.9 };
+/** CRT (RV apex + LV lateral wall): negative lead I, dominant R in V1, rightward/superior. */
+const BIV_AXIS = { x: -0.75, y: -0.35, z: 0.75 };
+
+/** Myocardial-capture paced QRS — width tracks LAT map when available */
 function pacedQrsLeads(
   t: number,
   mu: number,
   amp = 1.0,
   cycleSec = mapCycleSec,
   qrsSec = mapQrsSec(0.14),
+  axis: { x: number; y: number; z: number } = RV_APICAL_AXIS,
 ): Record<LeadId, number> {
   amp *= (NSR_QRS_PEAK * 1.05) / 1.15;
   const abs = (sec: number) => sec / Math.max(0.25, cycleSec);
@@ -345,11 +356,23 @@ function pacedQrsLeads(
     gauss(t, mu - abs(0.01 * w), abs(0.01 * w), -0.08) +
     gauss(t, mu + abs(0.016 * w), abs(0.03 * w), amp) +
     gauss(t, mu + abs(0.065 * w), abs(0.03 * w), -0.28);
-  // RV apical / LBBB-like: leftward · posterior (deep V1)
-  return scaleLeads(shape, projectCardiacVector(1, { x: 0.95, y: 0.1, z: -0.9 }));
+  return scaleLeads(shape, projectCardiacVector(1, axis));
 }
 
-/** RVOT-like paced QRS — inferior axis */
+/** Secondary (discordant) T of a myocardial-capture beat: opposite the QRS axis. */
+function pacedTLeads(
+  t: number,
+  mu: number,
+  axis: { x: number; y: number; z: number },
+  amp = 0.3,
+  sigma = 0.05,
+): Record<LeadId, number> {
+  return scaleLeads(gauss(t, mu, sigma, amp), projectCardiacVector(1, { x: -axis.x, y: -axis.y, z: -axis.z }));
+}
+
+const RVOT_AXIS = { x: 0.35, y: 0.85, z: -0.35 };
+
+/** RVOT-like paced QRS — LBBB-like with an inferior axis (tall R in II, III, aVF) */
 function pacedRvotQrsLeads(
   t: number,
   mu: number,
@@ -363,7 +386,7 @@ function pacedRvotQrsLeads(
     gauss(t, mu - abs(0.01 * w), abs(0.01 * w), -0.06) +
     gauss(t, mu + abs(0.016 * w), abs(0.028 * w), amp) +
     gauss(t, mu + abs(0.06 * w), abs(0.028 * w), -0.22);
-  return scaleLeads(shape, projectCardiacVector(1, { x: 0.35, y: -0.85, z: -0.35 }));
+  return scaleLeads(shape, projectCardiacVector(1, RVOT_AXIS));
 }
 
 function lbbbMorphQrs(t: number, mu: number, amp = 1.0, cycleSec = mapCycleSec): Record<LeadId, number> {
@@ -999,7 +1022,7 @@ function sampleAv2i(t: number): WaveSample {
           tWaveLeads(tt, e.qrs + 0.16 * s, 0.22, 0.035 * s),
         ),
       );
-      if (tt >= e.qrs - 0.02 * s && tt < e.qrs + 0.11 * s) {
+      if (tt >= e.qrs - 0.1 * s && tt < e.qrs + 0.11 * s) {
         meta = {
           phase:
             prSec < 0.22
@@ -1012,10 +1035,10 @@ function sampleAv2i(t: number): WaveSample {
         };
       } else if (tt >= e.qrs + 0.11 * s && tt < e.qrs + 0.22 * s) {
         meta = { phase: "T wave", active: ["myocardiumV"], mark: "T" };
-      } else if (tt > e.p && tt < e.qrs) {
-        meta = { phase: "Lengthening AV delay", active: ["av"], mark: "PR" };
+      } else if (tt > e.p + 0.05 * s && tt < e.qrs) {
+        meta = { phase: "Lengthening AV delay", active: tt >= e.qrs - 0.13 * s ? ["av", "his"] : ["av"], mark: "PR" };
       }
-    } else if (tt > e.p && tt < e.p + 0.2 * s + 0.04) {
+    } else if (tt > e.p + 0.05 * s && tt < e.p + 0.2 * s + 0.04) {
       meta = { phase: "Blocked P · no ventricular activation", active: ["av"], mark: "PR" };
     }
   }
@@ -1053,7 +1076,7 @@ function sampleAv21(t: number): WaveSample {
         leads,
         addLeads(qrsLeads(tt, e.qrs, 0.028 * s), tWaveLeads(tt, e.qrs + 0.16 * s, 0.22, 0.035 * s)),
       );
-      if (tt >= e.qrs - 0.02 * s && tt < e.qrs + 0.11 * s) {
+      if (tt >= e.qrs - 0.1 * s && tt < e.qrs + 0.11 * s) {
         meta = {
           phase: "Conducted (constant PR · 2:1)",
           active: ["av", "his", "rbb", "lbb", "lbba", "lbbp", "purkinjeR", "purkinjeL", "myocardiumV"],
@@ -1061,10 +1084,10 @@ function sampleAv21(t: number): WaveSample {
         };
       } else if (tt >= e.qrs + 0.11 * s && tt < e.qrs + 0.22 * s) {
         meta = { phase: "T wave", active: ["myocardiumV"], mark: "T" };
-      } else if (tt > e.p && tt < e.qrs) {
-        meta = { phase: "AV delay (constant PR)", active: ["av"], mark: "PR" };
+      } else if (tt > e.p + 0.05 * s && tt < e.qrs) {
+        meta = { phase: "AV delay (constant PR)", active: tt >= e.qrs - 0.13 * s ? ["av", "his"] : ["av"], mark: "PR" };
       }
-    } else if (tt > e.p && tt < e.p + 0.2 * s + 0.04) {
+    } else if (tt > e.p + 0.05 * s && tt < e.p + 0.2 * s + 0.04) {
       meta = { phase: "Blocked P · no QRS (2:1)", active: ["av"], mark: "PR" };
     }
   }
@@ -1103,7 +1126,7 @@ function sampleAv31(t: number): WaveSample {
         leads,
         addLeads(qrsLeads(tt, e.qrs, 0.028 * s), tWaveLeads(tt, e.qrs + 0.16 * s, 0.22, 0.035 * s)),
       );
-      if (tt >= e.qrs - 0.02 * s && tt < e.qrs + 0.11 * s) {
+      if (tt >= e.qrs - 0.1 * s && tt < e.qrs + 0.11 * s) {
         meta = {
           phase: "Conducted (constant PR · 3:1)",
           active: ["av", "his", "rbb", "lbb", "lbba", "lbbp", "purkinjeR", "purkinjeL", "myocardiumV"],
@@ -1111,10 +1134,10 @@ function sampleAv31(t: number): WaveSample {
         };
       } else if (tt >= e.qrs + 0.11 * s && tt < e.qrs + 0.22 * s) {
         meta = { phase: "T wave", active: ["myocardiumV"], mark: "T" };
-      } else if (tt > e.p && tt < e.qrs) {
-        meta = { phase: "AV delay (constant PR)", active: ["av"], mark: "PR" };
+      } else if (tt > e.p + 0.05 * s && tt < e.qrs) {
+        meta = { phase: "AV delay (constant PR)", active: tt >= e.qrs - 0.13 * s ? ["av", "his"] : ["av"], mark: "PR" };
       }
-    } else if (tt > e.p && tt < e.p + 0.2 * s + 0.04) {
+    } else if (tt > e.p + 0.05 * s && tt < e.p + 0.2 * s + 0.04) {
       meta = { phase: "Blocked P · high-grade AV block", active: ["av"], mark: "PR" };
     }
   }
@@ -1158,7 +1181,7 @@ function sampleAv2ii(t: number): WaveSample {
           tWaveLeads(tt, e.qrs + 0.16 * s, 0.28, 0.04 * s),
         ),
       );
-      if (tt >= e.qrs - 0.02 * s && tt < e.qrs + 0.11 * s) {
+      if (tt >= e.qrs - 0.1 * s && tt < e.qrs + 0.11 * s) {
         meta = {
           phase: "Conducted · infra-His intact",
           active: ["his", "rbb", "lbb", "lbba", "lbbp", "purkinjeR", "purkinjeL", "myocardiumV"],
@@ -1166,10 +1189,10 @@ function sampleAv2ii(t: number): WaveSample {
         };
       } else if (tt >= e.qrs + 0.11 * s && tt < e.qrs + 0.24 * s) {
         meta = { phase: "T wave", active: ["myocardiumV"], mark: "T" };
-      } else if (tt > e.p && tt < e.qrs) {
-        meta = { phase: "PR interval (stable)", active: ["av"], mark: "PR" };
+      } else if (tt > e.p + 0.05 * s && tt < e.qrs) {
+        meta = { phase: "PR interval (stable)", active: tt >= e.qrs - 0.13 * s ? ["av", "his"] : ["av"], mark: "PR" };
       }
-    } else if (tt > e.p && tt < e.p + 0.2 * s + 0.04) {
+    } else if (tt > e.p + 0.05 * s && tt < e.p + 0.2 * s + 0.04) {
       meta = { phase: "Sudden block in His–Purkinje", active: ["his"], mark: "PR" };
     }
   }
@@ -1201,7 +1224,7 @@ function sampleAv3Junctional(t: number): WaveSample {
     meta = { phase: "Atrial depolarization · blocked at AV node", active: ["sa", "internodal", "myocardiumA"], mark: "P" };
   }
   for (const escape of escapes) {
-    if (tt >= escape - 0.02 * s && tt < escape + 0.1 * s) {
+    if (tt >= escape - 0.13 * s && tt < escape + 0.1 * s) {
       meta = {
         phase: "Junctional / His escape · narrow QRS",
         active: ["his", "rbb", "lbb", "lbba", "lbbp", "purkinjeR", "purkinjeL", "myocardiumV"],
@@ -1829,61 +1852,167 @@ export function samplePvcPattern(
   return pack(leads, meta);
 }
 
-function sampleVt(t: number): WaveSample {
+function blendLeadMaps(
+  a: Record<LeadId, number>,
+  b: Record<LeadId, number>,
+  u: number,
+): Record<LeadId, number> {
+  const out = emptyLeads();
+  const t = Math.min(1, Math.max(0, u));
+  for (const id of LEADS) out[id] = a[id]! * (1 - t) + b[id]! * t;
+  return out;
+}
+
+type VtMorph = "nw" | "lbbb" | "rbbb";
+
+function vtWideQrs(t: number, mu: number, morph: VtMorph, cycleSec: number): Record<LeadId, number> {
+  if (morph === "lbbb") return lbbbMorphQrs(t, mu, 1.0, cycleSec);
+  if (morph === "rbbb") return rbbbMorphQrs(t, mu, 1.0, cycleSec);
+  return wideQrsLeads(t, mu, 1.0, cycleSec);
+}
+
+function vtDiscordantT(
+  t: number,
+  mu: number,
+  morph: VtMorph,
+  cycleSec: number,
+): Record<LeadId, number> {
+  const abs = (sec: number) => sec / cycleSec;
+  if (morph === "lbbb") {
+    return scaleLeads(
+      gauss(t, mu + abs(0.18), abs(0.05), 0.34),
+      projectCardiacVector(1, { x: -0.7, y: -0.2, z: 0.75 }),
+    );
+  }
+  if (morph === "rbbb") {
+    return scaleLeads(
+      gauss(t, mu + abs(0.18), abs(0.05), 0.32),
+      projectCardiacVector(1, { x: 0.55, y: 0.4, z: -0.7 }),
+    );
+  }
+  return scaleLeads(gauss(t, mu + abs(0.18), abs(0.05), -0.36), VT_DISCORDANT_T);
+}
+
+/**
+ * Monomorphic VT strip with AV dissociation and occasional capture / fusion.
+ * Capture = sinus fully writes the QRS (narrower, top-down). Fusion = collision morph.
+ */
+function sampleVtStrip(t: number, morph: VtMorph, label: string): WaveSample {
   const tt = clamp01(t);
-  const CYCLE = 0.4;
+  const CYCLE = VT_STRIP_CYCLE_SEC;
   const abs = (sec: number) => sec / CYCLE;
-  const qrsMu = 0.3;
-  const leads = addLeads(
-    wideQrsLeads(tt, qrsMu, 1.0, CYCLE),
-    scaleLeads(gauss(tt, qrsMu + abs(0.18), abs(0.05), -0.36), VT_DISCORDANT_T),
-  );
-  return pack(
-    leads,
-    phaseFor(tt, [
-      { start: 0.08, end: 0.55, phase: "Ventricular reentry · monomorphic", active: ["myocardiumV", "purkinjeL", "purkinjeR"], mark: "QRS" },
-      { start: 0.55, end: 0.95, phase: "Wide-complex repolarization", active: ["myocardiumV"], mark: "T" },
-    ]),
-  );
+  let leads = emptyLeads();
+  const windows: Window[] = [];
+
+  // Dissociated atrial rhythm (independent of the VT)
+  for (const pSec of VT_STRIP_P_SEC) {
+    leads = addLeads(leads, pWaveLeads(tt, abs(pSec), 0.15, abs(0.022)));
+    const p0 = abs(pSec) - abs(0.03);
+    const p1 = abs(pSec) + abs(0.05);
+    windows.push({
+      start: Math.max(0, p0),
+      end: Math.min(1, p1),
+      phase: "Dissociated P · AV dissociation",
+      active: ["sa", "internodal", "myocardiumA"],
+      mark: "P",
+    });
+  }
+
+  for (const beat of VT_STRIP_BEATS) {
+    const mu = abs(beat.qSec);
+    const q0 = mu - abs(0.06);
+    const q1 = mu + abs(0.14);
+    const t0 = mu + abs(0.14);
+    const t1 = Math.min(0.99, mu + abs(0.3));
+
+    if (beat.kind === "capture") {
+      // Near-physiologic QRS from conducted sinus — proves AV dissociation
+      leads = addLeads(leads, qrsLeads(tt, mu, abs(0.028), 0.92));
+      leads = addLeads(leads, tWaveLeads(tt, mu + abs(0.16), 0.3, abs(0.042)));
+      windows.push({
+        start: q0,
+        end: q1,
+        phase: "Capture beat · sinus conducts through His–Purkinje",
+        active: ["his", "rbb", "lbb", "lbba", "lbbp", "purkinjeR", "purkinjeL", "myocardiumV"],
+        mark: "QRS",
+      });
+      windows.push({
+        start: t0,
+        end: t1,
+        phase: "Capture · ventricular repolarization",
+        active: ["myocardiumV"],
+        mark: "T",
+      });
+      continue;
+    }
+
+    if (beat.kind === "fusion") {
+      // Intermediate morph: VT focus + sinus wave collide
+      const wide = vtWideQrs(tt, mu, morph, CYCLE);
+      const narrow = qrsLeads(tt, mu, abs(0.03), 0.85);
+      leads = addLeads(leads, blendLeadMaps(wide, narrow, 0.42));
+      leads = addLeads(
+        leads,
+        blendLeadMaps(
+          vtDiscordantT(tt, mu, morph, CYCLE),
+          tWaveLeads(tt, mu + abs(0.16), 0.26, abs(0.04)),
+          0.4,
+        ),
+      );
+      windows.push({
+        start: q0,
+        end: q1,
+        phase: "Fusion beat · sinus + VT collide",
+        active: ["his", "rbb", "lbb", "purkinjeR", "purkinjeL", "myocardiumV"],
+        mark: "QRS",
+      });
+      windows.push({
+        start: t0,
+        end: t1,
+        phase: "Fusion · hybrid repolarization",
+        active: ["myocardiumV"],
+        mark: "T",
+      });
+      continue;
+    }
+
+    leads = addLeads(leads, vtWideQrs(tt, mu, morph, CYCLE));
+    leads = addLeads(leads, vtDiscordantT(tt, mu, morph, CYCLE));
+    windows.push({
+      start: q0,
+      end: q1,
+      phase: `${label} · myocardial focus`,
+      active:
+        morph === "lbbb"
+          ? ["myocardiumV", "purkinjeR", "rbb"]
+          : morph === "rbbb"
+            ? ["myocardiumV", "purkinjeL", "lbb"]
+            : ["myocardiumV", "purkinjeL", "purkinjeR"],
+      mark: "QRS",
+    });
+    windows.push({
+      start: t0,
+      end: t1,
+      phase: "Wide-complex repolarization",
+      active: ["myocardiumV"],
+      mark: "T",
+    });
+  }
+
+  windows.sort((a, b) => a.start - b.start);
+  return pack(leads, phaseFor(tt, windows));
+}
+
+function sampleVt(t: number): WaveSample {
+  return sampleVtStrip(t, "nw", "Monomorphic VT");
 }
 
 function sampleVtMonoLbbb(t: number): WaveSample {
-  const tt = clamp01(t);
-  const CYCLE = 0.4;
-  const abs = (sec: number) => sec / CYCLE;
-  const qrsMu = 0.28;
-  let leads = lbbbMorphQrs(tt, qrsMu, 1.0, CYCLE);
-  // Discordant T (opposite LBBB vector)
-  leads = addLeads(
-    leads,
-    scaleLeads(gauss(tt, qrsMu + abs(0.18), abs(0.05), 0.34), projectCardiacVector(1, { x: -0.7, y: -0.2, z: 0.75 })),
-  );
-  return pack(
-    leads,
-    phaseFor(tt, [
-      { start: 0.08, end: 0.55, phase: "Monomorphic VT · LBBB morphology", active: ["myocardiumV", "purkinjeR", "rbb"], mark: "QRS" },
-      { start: 0.55, end: 0.95, phase: "Discordant T", active: ["myocardiumV"], mark: "T" },
-    ]),
-  );
+  return sampleVtStrip(t, "lbbb", "Monomorphic VT · LBBB morphology");
 }
 
 function sampleVtMonoRbbb(t: number): WaveSample {
-  const tt = clamp01(t);
-  const CYCLE = 0.4;
-  const abs = (sec: number) => sec / CYCLE;
-  const qrsMu = 0.28;
-  let leads = rbbbMorphQrs(tt, qrsMu, 1.0, CYCLE);
-  leads = addLeads(
-    leads,
-    scaleLeads(gauss(tt, qrsMu + abs(0.18), abs(0.05), 0.32), projectCardiacVector(1, { x: 0.55, y: 0.4, z: -0.7 })),
-  );
-  return pack(
-    leads,
-    phaseFor(tt, [
-      { start: 0.08, end: 0.55, phase: "Monomorphic VT · RBBB morphology", active: ["myocardiumV", "purkinjeL", "lbb"], mark: "QRS" },
-      { start: 0.55, end: 0.95, phase: "Secondary T changes", active: ["myocardiumV"], mark: "T" },
-    ]),
-  );
+  return sampleVtStrip(t, "rbbb", "Monomorphic VT · RBBB morphology");
 }
 
 function sampleVtPoly(t: number): WaveSample {
@@ -2953,37 +3082,29 @@ function samplePacedAtrial(t: number): WaveSample {
   );
 }
 
+/**
+ * Myocardial capture: the paced QRS leaves the spike almost at once (~10 ms latency).
+ * His capture has an HV-like latency (~40 ms); LBAP is near-immediate.
+ */
+const MYO_SPIKE_TO_QRS = 0.055;
+
 function samplePacedVentricular(t: number): WaveSample {
   const tt = clamp01(t);
   const spikeT = 0.18;
-  const qrsMu = 0.34;
+  const qrsMu = spikeT + MYO_SPIKE_TO_QRS;
   const qrsEnd = Math.min(0.72, qrsMu + mapQrsSec(0.16) / mapCycleSec + 0.04);
   let leads = paceSpike(tt, spikeT, 0.6);
   leads = addLeads(leads, pacedQrsLeads(tt, qrsMu, 1.0));
-  leads = addLeads(
-    leads,
-    scaleLeads(gauss(tt, Math.min(0.78, qrsEnd + 0.14), 0.055, 0.32), {
-      I: -0.7,
-      II: -0.35,
-      III: 0.25,
-      aVR: 0.5,
-      aVL: -0.6,
-      aVF: -0.1,
-      V1: 0.75,
-      V2: 0.65,
-      V3: 0.2,
-      V4: -0.35,
-      V5: -0.7,
-      V6: -0.8,
-    }),
-  );
+  const tMu = Math.min(0.78, qrsEnd + 0.14);
+  const tEnd = tMu + 0.11;
+  leads = addLeads(leads, pacedTLeads(tt, tMu, RV_APICAL_AXIS, 0.32, 0.055));
   return pack(
     leads,
     phaseFor(tt, [
-      { start: 0.16, end: 0.2, phase: "Ventricular pacing spike", active: [], mark: "QRS" },
-      { start: 0.26, end: qrsEnd, phase: "Captured wide QRS (LBBB-like)", active: ["purkinjeR", "purkinjeL", "rbb", "myocardiumV"], mark: "QRS" },
+      { start: 0.175, end: 0.2, phase: "Ventricular pacing spike", active: [], mark: "QRS" },
+      { start: 0.2, end: qrsEnd, phase: "Captured wide QRS (LBBB-like, superior axis)", active: ["purkinjeR", "purkinjeL", "rbb", "myocardiumV"], mark: "QRS" },
       { start: qrsEnd, end: Math.min(0.85, qrsEnd + 0.1), phase: "ST", active: ["myocardiumV"], mark: "ST" },
-      { start: Math.min(0.85, qrsEnd + 0.1), end: 0.95, phase: "Discordant T", active: ["myocardiumV"], mark: "T" },
+      { start: Math.min(0.85, qrsEnd + 0.1), end: tEnd, phase: "Discordant T", active: ["myocardiumV"], mark: "T" },
     ]),
   );
 }
@@ -2993,158 +3114,144 @@ function samplePacedDual(t: number): WaveSample {
   const aSpike = 0.06;
   const pMu = 0.15;
   const vSpike = 0.3;
-  const qrsMu = 0.46;
+  const qrsMu = vSpike + MYO_SPIKE_TO_QRS;
   const qrsEnd = Math.min(0.78, qrsMu + mapQrsSec(0.15) / mapCycleSec + 0.04);
   let leads = paceSpike(tt, aSpike, 0.45);
   leads = addLeads(leads, pWaveLeads(tt, pMu, 0.16));
   leads = addLeads(leads, paceSpike(tt, vSpike, 0.55));
   leads = addLeads(leads, pacedQrsLeads(tt, qrsMu, 0.95));
-  leads = addLeads(
-    leads,
-    scaleLeads(gauss(tt, Math.min(0.88, qrsEnd + 0.12), 0.05, 0.3), {
-      I: -0.65,
-      II: -0.3,
-      III: 0.2,
-      aVR: 0.45,
-      aVL: -0.55,
-      aVF: -0.05,
-      V1: 0.7,
-      V2: 0.6,
-      V3: 0.15,
-      V4: -0.3,
-      V5: -0.65,
-      V6: -0.75,
-    }),
-  );
+  const tEnd = Math.min(0.88, qrsEnd + 0.12) + 0.1;
+  leads = addLeads(leads, pacedTLeads(tt, Math.min(0.88, qrsEnd + 0.12), RV_APICAL_AXIS, 0.3));
   return pack(
     leads,
     phaseFor(tt, [
       { start: 0.04, end: 0.08, phase: "Atrial pacing spike · RA lead", active: ["myocardiumA"], mark: "P" },
-      { start: 0.1, end: 0.24, phase: "Captured P · atrial myocardial field", active: ["internodal", "myocardiumA"], mark: "P" },
-      { start: 0.24, end: 0.3, phase: "AV delay (paced)", active: ["av", "myocardiumA"], mark: "PR" },
-      { start: 0.28, end: 0.32, phase: "Ventricular pacing spike · RV apical", active: [], mark: "QRS" },
-      { start: 0.38, end: qrsEnd, phase: "Captured wide QRS", active: ["purkinjeR", "purkinjeL", "myocardiumV"], mark: "QRS" },
-      { start: qrsEnd, end: 0.95, phase: "Repolarization", active: ["myocardiumV"], mark: "T" },
+      { start: 0.1, end: 0.24, phase: "Captured P · atrial myocardial field", active: ["myocardiumA"], mark: "P" },
+      { start: 0.24, end: 0.29, phase: "AV delay (paced)", active: ["av", "myocardiumA"], mark: "PR" },
+      { start: 0.295, end: 0.32, phase: "Ventricular pacing spike · RV apical", active: [], mark: "QRS" },
+      { start: 0.32, end: qrsEnd, phase: "Captured wide QRS (LBBB-like, superior axis)", active: ["purkinjeR", "purkinjeL", "myocardiumV"], mark: "QRS" },
+      { start: qrsEnd, end: tEnd, phase: "Repolarization", active: ["myocardiumV"], mark: "T" },
     ]),
   );
 }
 
 function samplePacedRvSeptal(t: number): WaveSample {
   const tt = clamp01(t);
-  const qrsMu = 0.44;
+  const qrsMu = 0.3 + MYO_SPIKE_TO_QRS;
   const qrsEnd = Math.min(0.74, qrsMu + mapQrsSec(0.13) / mapCycleSec + 0.04);
   let leads = paceSpike(tt, 0.06, 0.4);
   leads = addLeads(leads, pWaveLeads(tt, 0.15, 0.16));
   leads = addLeads(leads, paceSpike(tt, 0.3, 0.55));
-  leads = addLeads(leads, pacedQrsLeads(tt, qrsMu, 0.88));
-  leads = addLeads(leads, tWaveLeads(tt, Math.min(0.8, qrsEnd + 0.12), 0.26, 0.045));
+  leads = addLeads(leads, pacedQrsLeads(tt, qrsMu, 0.88, mapCycleSec, mapQrsSec(0.14), RV_SEPTAL_AXIS));
+  const tEnd = Math.min(0.8, qrsEnd + 0.12) + 0.09;
+  leads = addLeads(leads, pacedTLeads(tt, Math.min(0.8, qrsEnd + 0.12), RV_SEPTAL_AXIS, 0.26, 0.045));
   return pack(
     leads,
     phaseFor(tt, [
       { start: 0.04, end: 0.08, phase: "Atrial pacing spike · RA", active: ["myocardiumA"], mark: "P" },
-      { start: 0.1, end: 0.22, phase: "Captured P", active: ["internodal", "myocardiumA"], mark: "P" },
-      { start: 0.22, end: 0.3, phase: "AV delay", active: ["av"], mark: "PR" },
-      { start: 0.28, end: 0.32, phase: "RV septal pacing spike", active: [], mark: "QRS" },
-      { start: 0.36, end: qrsEnd, phase: "Septal myocardial capture · moderately wide QRS", active: ["rbb", "purkinjeR", "purkinjeL", "myocardiumV"], mark: "QRS" },
-      { start: qrsEnd, end: 0.95, phase: "Repolarization", active: ["myocardiumV"], mark: "T" },
+      { start: 0.1, end: 0.22, phase: "Captured P", active: ["myocardiumA"], mark: "P" },
+      { start: 0.22, end: 0.29, phase: "AV delay", active: ["av"], mark: "PR" },
+      { start: 0.295, end: 0.32, phase: "RV septal pacing spike", active: [], mark: "QRS" },
+      { start: 0.32, end: qrsEnd, phase: "Septal myocardial capture · moderately wide QRS", active: ["rbb", "purkinjeR", "purkinjeL", "myocardiumV"], mark: "QRS" },
+      { start: qrsEnd, end: tEnd, phase: "Repolarization", active: ["myocardiumV"], mark: "T" },
     ]),
   );
 }
 
 function samplePacedRvot(t: number): WaveSample {
   const tt = clamp01(t);
-  const qrsMu = 0.44;
+  const qrsMu = 0.3 + MYO_SPIKE_TO_QRS;
   const qrsEnd = Math.min(0.74, qrsMu + mapQrsSec(0.13) / mapCycleSec + 0.04);
   let leads = paceSpike(tt, 0.06, 0.4);
   leads = addLeads(leads, pWaveLeads(tt, 0.15, 0.16));
   leads = addLeads(leads, paceSpike(tt, 0.3, 0.55));
   leads = addLeads(leads, pacedRvotQrsLeads(tt, qrsMu, 0.9));
-  leads = addLeads(leads, tWaveLeads(tt, Math.min(0.8, qrsEnd + 0.12), 0.26, 0.045));
+  const tEnd = Math.min(0.8, qrsEnd + 0.12) + 0.09;
+  leads = addLeads(leads, pacedTLeads(tt, Math.min(0.8, qrsEnd + 0.12), RVOT_AXIS, 0.26, 0.045));
   return pack(
     leads,
     phaseFor(tt, [
       { start: 0.04, end: 0.08, phase: "Atrial pacing spike · RA", active: ["myocardiumA"], mark: "P" },
-      { start: 0.1, end: 0.22, phase: "Captured P", active: ["internodal", "myocardiumA"], mark: "P" },
-      { start: 0.22, end: 0.3, phase: "AV delay", active: ["av"], mark: "PR" },
-      { start: 0.28, end: 0.32, phase: "RVOT pacing spike", active: [], mark: "QRS" },
-      { start: 0.36, end: qrsEnd, phase: "RVOT myocardial capture · inferior-axis QRS", active: ["rbb", "purkinjeR", "myocardiumV"], mark: "QRS" },
-      { start: qrsEnd, end: 0.95, phase: "Repolarization", active: ["myocardiumV"], mark: "T" },
+      { start: 0.1, end: 0.22, phase: "Captured P", active: ["myocardiumA"], mark: "P" },
+      { start: 0.22, end: 0.29, phase: "AV delay", active: ["av"], mark: "PR" },
+      { start: 0.295, end: 0.32, phase: "RVOT pacing spike", active: [], mark: "QRS" },
+      { start: 0.32, end: qrsEnd, phase: "RVOT myocardial capture · inferior-axis QRS", active: ["rbb", "purkinjeR", "myocardiumV"], mark: "QRS" },
+      { start: qrsEnd, end: tEnd, phase: "Repolarization", active: ["myocardiumV"], mark: "T" },
     ]),
   );
 }
 
 function samplePacedHis(t: number): WaveSample {
   const tt = clamp01(t);
-  const qrsMu = 0.4;
+  const qrsMu = 0.375;
   const qrsEnd = Math.min(0.64, qrsMu + mapQrsSec(0.09) / mapCycleSec + 0.04);
   let leads = paceSpike(tt, 0.06, 0.4);
   leads = addLeads(leads, pWaveLeads(tt, 0.15, 0.16));
   leads = addLeads(leads, paceSpike(tt, 0.3, 0.5));
   leads = addLeads(leads, qrsLeads(tt, qrsMu, 0.024 * (mapQrsSec(0.09) / 0.09), 1.0));
-  leads = addLeads(leads, tWaveLeads(tt, 0.64, 0.26, 0.045));
+  const tEnd = 0.615 + 0.09;
+  leads = addLeads(leads, tWaveLeads(tt, 0.615, 0.26, 0.045));
   return pack(
     leads,
     phaseFor(tt, [
       { start: 0.04, end: 0.08, phase: "Atrial pacing spike · RA", active: ["myocardiumA"], mark: "P" },
-      { start: 0.1, end: 0.22, phase: "Captured P", active: ["internodal", "myocardiumA"], mark: "P" },
-      { start: 0.22, end: 0.3, phase: "AV delay", active: ["av"], mark: "PR" },
-      { start: 0.28, end: 0.32, phase: "His-bundle pacing spike", active: [], mark: "QRS" },
-      { start: 0.36, end: qrsEnd, phase: "His capture · near-physiologic QRS", active: ["his", "rbb", "lbb", "purkinjeR", "purkinjeL", "myocardiumV"], mark: "QRS" },
-      { start: qrsEnd, end: 0.95, phase: "Repolarization", active: ["myocardiumV"], mark: "T" },
+      { start: 0.1, end: 0.22, phase: "Captured P", active: ["myocardiumA"], mark: "P" },
+      { start: 0.22, end: 0.29, phase: "AV delay", active: ["av"], mark: "PR" },
+      { start: 0.295, end: 0.34, phase: "His-bundle pacing spike · HV latency", active: ["his"], mark: "QRS" },
+      { start: 0.34, end: qrsEnd, phase: "His capture · near-physiologic QRS", active: ["his", "rbb", "lbb", "purkinjeR", "purkinjeL", "myocardiumV"], mark: "QRS" },
+      { start: qrsEnd, end: tEnd, phase: "Repolarization", active: ["myocardiumV"], mark: "T" },
     ]),
   );
 }
 
 function samplePacedLbap(t: number): WaveSample {
   const tt = clamp01(t);
-  const qrsMu = 0.4;
-  const qrsEnd = Math.min(0.66, qrsMu + mapQrsSec(0.1) / mapCycleSec + 0.04);
+  const qrsMu = 0.35;
+  const qrsEnd = Math.min(0.66, qrsMu + mapQrsSec(0.11) / mapCycleSec + 0.04);
   let leads = paceSpike(tt, 0.06, 0.4);
   leads = addLeads(leads, pWaveLeads(tt, 0.15, 0.16));
   leads = addLeads(leads, paceSpike(tt, 0.3, 0.5));
   leads = addLeads(leads, qrsLeads(tt, qrsMu, 0.026 * (mapQrsSec(0.1) / 0.1), 0.95));
-  leads = addLeads(leads, scaleLeads(gauss(tt, 0.42, 0.02, 0.08), { V1: -0.2, I: 0.15, V6: 0.2 }));
-  leads = addLeads(leads, tWaveLeads(tt, 0.66, 0.26, 0.045));
+  // Right ventricle activates last from the left-sided capture: terminal R′ in V1 (pseudo-RBBB)
+  leads = addLeads(
+    leads,
+    scaleLeads(gauss(tt, qrsMu + 0.045, 0.014, 0.22), projectCardiacVector(1, { x: -0.6, y: 0.05, z: 0.85 })),
+  );
+  const tEnd = 0.61 + 0.09;
+  leads = addLeads(leads, tWaveLeads(tt, 0.61, 0.26, 0.045));
   return pack(
     leads,
     phaseFor(tt, [
       { start: 0.04, end: 0.08, phase: "Atrial pacing spike · RA", active: ["myocardiumA"], mark: "P" },
-      { start: 0.1, end: 0.22, phase: "Captured P", active: ["internodal", "myocardiumA"], mark: "P" },
-      { start: 0.22, end: 0.3, phase: "AV delay", active: ["av"], mark: "PR" },
-      { start: 0.28, end: 0.32, phase: "LBAP spike · left bundle area", active: [], mark: "QRS" },
-      { start: 0.36, end: qrsEnd, phase: "Physiologic / narrow QRS", active: ["lbb", "lbba", "lbbp", "rbb", "purkinjeL", "purkinjeR", "myocardiumV"], mark: "QRS" },
-      { start: qrsEnd, end: 0.95, phase: "Repolarization", active: ["myocardiumV"], mark: "T" },
+      { start: 0.1, end: 0.22, phase: "Captured P", active: ["myocardiumA"], mark: "P" },
+      { start: 0.22, end: 0.29, phase: "AV delay", active: ["av"], mark: "PR" },
+      { start: 0.295, end: 0.32, phase: "LBAP spike · left bundle area", active: [], mark: "QRS" },
+      { start: 0.32, end: qrsEnd, phase: "Left bundle capture · narrow QRS, terminal R′ in V1", active: ["lbb", "lbba", "lbbp", "rbb", "purkinjeL", "purkinjeR", "myocardiumV"], mark: "QRS" },
+      { start: qrsEnd, end: tEnd, phase: "Repolarization", active: ["myocardiumV"], mark: "T" },
     ]),
   );
 }
 
 function samplePacedBiv(t: number): WaveSample {
   const tt = clamp01(t);
-  const qrsMu = 0.44;
+  const qrsMu = 0.3 + MYO_SPIKE_TO_QRS;
   const qrsEnd = Math.min(0.72, qrsMu + mapQrsSec(0.12) / mapCycleSec + 0.04);
   let leads = paceSpike(tt, 0.06, 0.4);
   leads = addLeads(leads, pWaveLeads(tt, 0.15, 0.15));
   leads = addLeads(leads, paceSpike(tt, 0.3, 0.55));
-  leads = addLeads(leads, pacedQrsLeads(tt, qrsMu, 0.7));
-  leads = addLeads(leads, qrsLeads(tt, qrsMu + 0.02, 0.022, 0.45));
-  leads = addLeads(
-    leads,
-    scaleLeads(gauss(tt, Math.min(0.84, qrsEnd + 0.1), 0.05, 0.22), {
-      I: -0.35,
-      II: -0.15,
-      V1: 0.4,
-      V6: -0.4,
-    }),
-  );
+  // Both walls start together: narrower than RV pacing, vector swings right and anterior.
+  leads = addLeads(leads, pacedQrsLeads(tt, qrsMu, 0.9, mapCycleSec, mapQrsSec(0.12), BIV_AXIS));
+  const tEnd = Math.min(0.84, qrsEnd + 0.1) + 0.1;
+  leads = addLeads(leads, pacedTLeads(tt, Math.min(0.84, qrsEnd + 0.1), BIV_AXIS, 0.24));
   return pack(
     leads,
     phaseFor(tt, [
       { start: 0.04, end: 0.08, phase: "Atrial pacing spike · RA", active: ["myocardiumA"], mark: "P" },
-      { start: 0.1, end: 0.22, phase: "Captured P", active: ["internodal", "myocardiumA"], mark: "P" },
-      { start: 0.22, end: 0.3, phase: "AV delay", active: ["av"], mark: "PR" },
-      { start: 0.28, end: 0.32, phase: "BiV spike · RV + LV (CS)", active: [], mark: "QRS" },
-      { start: 0.36, end: qrsEnd, phase: "Fusion QRS · CRT capture", active: ["purkinjeR", "purkinjeL", "rbb", "lbb", "myocardiumV"], mark: "QRS" },
-      { start: qrsEnd, end: 0.95, phase: "Repolarization", active: ["myocardiumV"], mark: "T" },
+      { start: 0.1, end: 0.22, phase: "Captured P", active: ["myocardiumA"], mark: "P" },
+      { start: 0.22, end: 0.29, phase: "AV delay", active: ["av"], mark: "PR" },
+      { start: 0.295, end: 0.32, phase: "BiV spike · RV + LV (CS)", active: [], mark: "QRS" },
+      { start: 0.32, end: qrsEnd, phase: "Biventricular capture · negative I, dominant R in V1", active: ["purkinjeR", "purkinjeL", "rbb", "lbb", "myocardiumV"], mark: "QRS" },
+      { start: qrsEnd, end: tEnd, phase: "Repolarization", active: ["myocardiumV"], mark: "T" },
     ]),
   );
 }
@@ -3155,7 +3262,7 @@ function sampleFailureToPace(t: number): WaveSample {
   const s = paperScale(CYCLE);
   const vtS = 0.4 / CYCLE;
   let leads = emptyLeads();
-  leads = addLeads(leads, paceSpike(tt, nrm(0.2, CYCLE), 0.55));
+  leads = addLeads(leads, paceSpike(tt, nrm(0.295, CYCLE), 0.55));
   leads = addLeads(
     leads,
     scaleLeads(
@@ -3210,7 +3317,7 @@ function sampleFailureToPace(t: number): WaveSample {
     active: [],
     mark: "TP",
   };
-  if (tt < nrm(0.35, CYCLE)) meta = { phase: "Ventricular pacing spike", active: ["myocardiumV"], mark: "QRS" };
+  if (tt < nrm(0.305, CYCLE)) meta = { phase: "Ventricular pacing spike", active: [], mark: "QRS" };
   else if (tt < nrm(0.7, CYCLE)) meta = { phase: "Captured paced QRS", active: ["purkinjeR", "myocardiumV"], mark: "QRS" };
   else if (tt < nrm(1.2, CYCLE)) meta = { phase: "Expected pace — no output", active: [], mark: "TP" };
   else if (tt < nrm(1.9, CYCLE)) meta = { phase: "Asystolic pause", active: [], mark: "TP" };
@@ -3224,7 +3331,7 @@ function sampleFailureToCapture(t: number): WaveSample {
   const s = paperScale(CYCLE);
   const vtS = 0.4 / CYCLE;
   let leads = emptyLeads();
-  for (const sec of [0.25, 0.85, 1.45]) {
+  for (const sec of [0.31, 0.91, 1.51]) {
     leads = addLeads(leads, paceSpike(tt, nrm(sec, CYCLE), 0.6));
   }
   const cap = nrm(1.55, CYCLE);
@@ -3257,7 +3364,7 @@ function sampleFailureToCapture(t: number): WaveSample {
     active: [],
     mark: "TP",
   };
-  if ([0.25, 0.85, 1.45].some((sec) => Math.abs(tt - nrm(sec, CYCLE)) < 0.04 * s + 0.01)) {
+  if ([0.31, 0.91].some((sec) => Math.abs(tt - nrm(sec, CYCLE)) < 0.04 * s + 0.01)) {
     meta = { phase: "Pacing spike · no capture", active: [], mark: "TP" };
   }
   if (tt >= nrm(1.5, CYCLE) && tt < nrm(1.85, CYCLE)) {
@@ -3277,7 +3384,7 @@ function sampleFailureToSense(t: number): WaveSample {
     addLeads(pWaveLeads(tt, nrm(0.12, CYCLE), 0.18, 0.025 * s), qrsLeads(tt, nrm(0.28, CYCLE), 0.028 * s)),
     tWaveLeads(tt, nrm(0.55, CYCLE), 0.28, 0.04 * s),
   );
-  leads = addLeads(leads, paceSpike(tt, nrm(0.7, CYCLE), 0.65));
+  leads = addLeads(leads, paceSpike(tt, nrm(0.785, CYCLE), 0.65));
   const paced = nrm(0.82, CYCLE);
   leads = addLeads(
     leads,
@@ -3311,7 +3418,8 @@ function sampleFailureToSense(t: number): WaveSample {
       active: ["his", "rbb", "lbb", "purkinjeR", "purkinjeL", "myocardiumV"],
       mark: "QRS",
     };
-  } else if (tt < nrm(0.75, CYCLE)) meta = { phase: "Inappropriate pacing spike", active: [], mark: "QRS" };
+  } else if (tt < nrm(0.77, CYCLE)) meta = { phase: "Undersensing · pacer still timing", active: [], mark: "TP" };
+  else if (tt < nrm(0.795, CYCLE)) meta = { phase: "Inappropriate pacing spike", active: [], mark: "QRS" };
   else if (tt < nrm(1.05, CYCLE)) meta = { phase: "Paced QRS after undersense", active: ["myocardiumV", "purkinjeR"], mark: "QRS" };
   else meta = { phase: "Repolarization", active: ["myocardiumV"], mark: "T" };
   return pack(leads, meta);
@@ -3515,16 +3623,6 @@ function smoothstep(x: number): number {
   return t * t * (3 - 2 * t);
 }
 
-function lerpWaveSample(a: WaveSample, b: WaveSample, u: number): WaveSample {
-  const w = Math.max(0, Math.min(1, u));
-  const leads = emptyLeads();
-  for (const lead of LEADS) {
-    leads[lead] = a.leads[lead]! * (1 - w) + b.leads[lead]! * w;
-  }
-  const src = w < 0.45 ? a : b;
-  return pack(leads, { phase: src.phase, active: src.active, mark: src.mark });
-}
-
 /** Suggested wall-clock length for post-shock recovery (5–8 s). */
 export function cardioversionDurationSec(from: FindingId): number {
   if (from === "vfCoarse" || from === "vfFine" || from === "torsades") return 7.8;
@@ -3536,12 +3634,11 @@ export function cardioversionDurationSec(from: FindingId): number {
 }
 
 /**
- * Continuous post-shock recovery → target rhythm.
- * Early strip is decaying fine-VF residual (chaotic undulations only — no discrete
- * QRS / VT-like escapes), then crossfades into the chosen finding.
+ * Post-shock residual only: decaying fine-VF hash (chaotic undulations, no discrete
+ * QRS / VT-like escapes), gone by ~80% of the window.
  * `t` is normalized over the recovery window (0…1).
  */
-export function samplePostCardioversion(
+function sampleCvResidual(
   t: number,
   from: FindingId,
   to: FindingId = "nsr",
@@ -3656,30 +3753,55 @@ export function samplePostCardioversion(
     meta = { phase: "Persistent asystole · no escape", active: [], mark: "TP" };
   }
 
-  const recovery: WaveSample = pack(leads, meta);
+  return pack(leads, meta);
+}
 
-  // Crossfade into target after the VF residual has had time to run
-  const targetAnchor = 0.62;
-  const targetSpan = 1 - targetAnchor;
-  const targetCycles = 1.85;
-  const targetT =
-    tt <= targetAnchor ? 0 : clamp01((((tt - targetAnchor) / targetSpan) * targetCycles) % 1);
-  const target = sampleWave(to, targetT);
-  const toLabel = to === "nsr" ? "sinus" : getFindingShort(to);
-  const targetLabeled: WaveSample = {
-    ...target,
-    phase:
-      tt < 0.82
-        ? `Merging into ${toLabel} · ${target.phase}`
-        : tt < 0.93
-          ? `${toLabel} restoring · ${target.phase}`
-          : target.phase,
-  };
+/** Fraction of the recovery window after which the target rhythm's first beat starts. */
+const CV_TARGET_ANCHOR = 0.62;
 
-  const blend = smoothstep((tt - 0.68) / 0.26);
-  if (blend <= 0.001) return recovery;
-  if (blend >= 0.999) return targetLabeled;
-  return lerpWaveSample(recovery, targetLabeled, blend);
+function cvTargetStartSec(durationSec: number): number {
+  return CV_TARGET_ANCHOR * durationSec;
+}
+
+/**
+ * Sample a finding as if the strip were running at `cycleSec`. Samplers read the
+ * live map timing; during recovery that holds the whole recovery window, which
+ * would squeeze every complex.
+ */
+function sampleWaveAtCycle(id: FindingId, t: number, cycleSec: number): WaveSample {
+  const prevCycle = mapCycleSec;
+  const prevQrs = mapQrsDurationSec;
+  mapCycleSec = Math.max(0.25, cycleSec);
+  mapQrsDurationSec = null;
+  try {
+    return sampleWave(id, t);
+  } finally {
+    mapCycleSec = prevCycle;
+    mapQrsDurationSec = prevQrs;
+  }
+}
+
+/**
+ * Target rhythm after the shock, at its real rate from the first beat. The first
+ * two beats come in smaller (stunned myocardium), then full size.
+ */
+function sampleCvTarget(
+  postSec: number,
+  durationSec: number,
+  targetCycleSec: number,
+  to: FindingId,
+): WaveSample | null {
+  const since = postSec - cvTargetStartSec(durationSec);
+  if (since < 0) return null;
+  const cycle = Math.max(0.25, targetCycleSec);
+  const beat = Math.floor(since / cycle);
+  const phase = since / cycle - beat;
+  const target = sampleWaveAtCycle(to, phase, cycle);
+  const gain = beat === 0 ? 0.55 : beat === 1 ? 0.85 : 1;
+  if (gain === 1) return target;
+  const leads = emptyLeads();
+  for (const lead of LEADS) leads[lead] = target.leads[lead]! * gain;
+  return pack(leads, { phase: target.phase, active: target.active, mark: target.mark });
 }
 
 function getFindingShort(id: FindingId): string {
@@ -3707,38 +3829,20 @@ function getFindingShort(id: FindingId): string {
   }
 }
 
-/** Target-rhythm cycle phase at the end of a recovery window (seamless handoff). */
-export function cardioversionEndTargetPhase(): number {
-  const targetAnchor = 0.62;
-  const targetSpan = 1 - targetAnchor;
-  const targetCycles = 1.85;
-  return clamp01(((((1 - targetAnchor) / targetSpan) * targetCycles) % 1));
-}
-
-/** @deprecated use cardioversionEndTargetPhase */
-export function cardioversionEndNsrPhase(): number {
-  return cardioversionEndTargetPhase();
-}
-
-  /** Absolute-time recovery / target phase for conduction + strip continuity.
-   * `elapsedSec` is time since the shock (not wall-clock).
-   */
+/**
+ * Beat phase after the shock (`elapsedSec` since the shock). Before the target's
+ * first beat this is recovery progress; from then on it is the target rhythm's
+ * own phase, continuous through settle and release.
+ */
 export function cardioversionTCycle(
   elapsedSec: number,
   durationSec: number,
   targetCycleSec: number,
 ): number {
-  const targetAnchor = 0.62;
-  const targetSpan = 1 - targetAnchor;
-  const targetCycles = 1.85;
-  const cycle = Math.max(0.25, targetCycleSec);
-  if (elapsedSec < durationSec) {
-    const tt = Math.max(0, elapsedSec) / Math.max(0.001, durationSec);
-    if (tt <= targetAnchor) return tt;
-    return clamp01((((tt - targetAnchor) / targetSpan) * targetCycles) % 1);
-  }
-  const post = elapsedSec - durationSec;
-  return clamp01(cardioversionEndTargetPhase() + post / cycle);
+  const start = cvTargetStartSec(durationSec);
+  if (elapsedSec < start) return Math.max(0, elapsedSec) / Math.max(0.001, durationSec);
+  const u = (elapsedSec - start) / Math.max(0.25, targetCycleSec);
+  return u - Math.floor(u);
 }
 
 /** Wall-clock phase helper spanning pre-shock → recovery → target. */
@@ -3759,7 +3863,8 @@ export function cardioversionWallTCycle(
 /**
  * Absolute-time cardioversion sampler.
  * Times before `shockAtSec` keep the prior rhythm so the rolling strip shows
- * the old morphology scrolling into the shock / recovery.
+ * the old morphology scrolling into the shock / recovery. The target rhythm
+ * starts during recovery at its own rate and simply continues afterwards.
  */
 export function sampleCardioversionAt(
   tAbs: number,
@@ -3773,13 +3878,22 @@ export function sampleCardioversionAt(
   if (tAbs < shockAtSec) {
     const cycle = Math.max(0.25, fromCycleSec);
     const phase = (((tAbs % cycle) + cycle) % cycle) / cycle;
-    return sampleWave(from, phase);
+    return sampleWaveAtCycle(from, phase, cycle);
   }
   const post = tAbs - shockAtSec;
-  if (post < durationSec) {
-    return samplePostCardioversion(post / durationSec, from, to);
-  }
-  return sampleWave(to, cardioversionTCycle(post, durationSec, targetCycleSec));
+  const target = sampleCvTarget(post, durationSec, targetCycleSec, to);
+  if (post >= durationSec) return target!;
+  const tt = post / durationSec;
+  const residual = sampleCvResidual(tt, from, to);
+  if (!target) return residual;
+  const leads = emptyLeads();
+  for (const lead of LEADS) leads[lead] = residual.leads[lead]! + target.leads[lead]!;
+  const toLabel = to === "nsr" ? "sinus" : getFindingShort(to);
+  return pack(leads, {
+    phase: tt < 0.82 ? `Merging into ${toLabel} · ${target.phase}` : `${toLabel} restoring · ${target.phase}`,
+    active: target.active,
+    mark: target.mark,
+  });
 }
 
 export function sampleWave(id: FindingId, t: number): WaveSample {
@@ -3793,9 +3907,15 @@ export type StimSiteRef = {
   pathU: number;
   name: string;
   detail?: string;
+  /** Site in heart-local coordinates (where the capture focus seeds the field) */
+  pos?: [number, number, number];
+  /** Mean activation vector from the site (EKG hexaxial frame) */
+  axis?: { x: number; y: number; z: number };
 };
 
-function stimKind(id: SegmentId): "atrial" | "junctional" | "rightVent" | "leftVent" | "accessory" | "ventricular" {
+export type StimKind = "atrial" | "junctional" | "rightVent" | "leftVent" | "accessory" | "ventricular";
+
+export function stimKind(id: SegmentId): StimKind {
   switch (id) {
     case "sa":
     case "internodal":
@@ -3823,158 +3943,89 @@ function stimKind(id: SegmentId): "atrial" | "junctional" | "rightVent" | "leftV
   }
 }
 
+/** Spike / capture timing for stimulate mode (cycle fractions), shared with the model. */
+export const STIM_TIMING = {
+  atrial: { spike: 0.06, capture: 0.1 },
+  junctional: { spike: 0.3, capture: 0.335 },
+  ventricular: { spike: 0.18, capture: 0.19 },
+} as const;
+
+export function stimTimingFor(kind: StimKind): { spike: number; capture: number } {
+  return kind === "atrial" ? STIM_TIMING.atrial : kind === "junctional" ? STIM_TIMING.junctional : STIM_TIMING.ventricular;
+}
+
+/** Retrograde atrial activation from the AV junction: superior P (negative II, III, aVF). */
+const RETRO_P_AXIS = { x: -0.25, y: -0.9, z: 0.2 };
+
 /** EKG generated by pacing from a clicked conduction site */
 export function sampleStimulated(site: StimSiteRef, t: number): WaveSample {
   const tt = clamp01(t);
   const kind = stimKind(site.segmentId);
-  const spikeT = 0.1;
-  const qrsT = kind === "atrial" ? 0.4 : kind === "junctional" ? 0.32 : 0.32;
-
-  let leads = paceSpike(tt, spikeT, 0.55);
+  const { spike } = stimTimingFor(kind);
+  let leads = paceSpike(tt, spike, 0.55);
 
   if (kind === "atrial") {
-    leads = addLeads(leads, pWaveLeads(tt, 0.18, 0.18));
-    leads = addLeads(leads, qrsLeads(tt, qrsT, 0.024, 1.0));
-    leads = addLeads(leads, tWaveLeads(tt, qrsT + 0.26, 0.28, 0.045));
+    // Atrial capture → P with the site's own axis → conducted narrow QRS (AAI timing)
+    const pAxis = site.axis ?? { x: 0.7, y: 0.75, z: -0.15 };
+    leads = addLeads(leads, scaleLeads(gauss(tt, 0.15, 0.028, 0.18), projectCardiacVector(1, pAxis)));
+    leads = addLeads(leads, qrsLeads(tt, 0.36));
+    leads = addLeads(leads, tWaveLeads(tt, 0.62));
     return pack(
       leads,
       phaseFor(tt, [
-        { start: 0.08, end: 0.12, phase: `Pace spike · ${site.name}`, active: [site.segmentId, "myocardiumA"], mark: "P" },
-        { start: 0.14, end: 0.24, phase: "Captured atrial depolarization", active: ["internodal", "myocardiumA"], mark: "P" },
-        { start: 0.24, end: 0.36, phase: "AV conduction", active: ["av"], mark: "PR" },
-        { start: 0.36, end: 0.48, phase: "Narrow QRS", active: ["his", "rbb", "lbb", "purkinjeR", "purkinjeL", "myocardiumV"], mark: "QRS" },
-        { start: 0.45, end: 0.55, phase: "ST", active: ["myocardiumV"], mark: "ST" },
-        { start: 0.55, end: 0.75, phase: "T wave", active: ["myocardiumV"], mark: "T" },
+        { start: 0.055, end: 0.08, phase: `Pace spike · ${site.name}`, active: [], mark: "P" },
+        { start: 0.08, end: 0.22, phase: "Captured atrial depolarization · site-specific P axis", active: [site.segmentId, "myocardiumA"], mark: "P" },
+        { start: 0.22, end: 0.32, phase: "AV conduction", active: ["av"], mark: "PR" },
+        { start: 0.32, end: 0.44, phase: "Narrow QRS", active: ["his", "rbb", "lbb", "purkinjeR", "purkinjeL", "myocardiumV"], mark: "QRS" },
+        { start: 0.44, end: 0.54, phase: "ST", active: ["myocardiumV"], mark: "ST" },
+        { start: 0.54, end: 0.74, phase: "T wave", active: ["myocardiumV"], mark: "T" },
       ]),
     );
   }
 
   if (kind === "junctional") {
-    // Retrograde or absent P; narrow QRS
-    leads = addLeads(leads, scaleLeads(gauss(tt, 0.34, 0.022, -0.1), NSR_P));
-    leads = addLeads(leads, qrsLeads(tt, qrsT, 0.024, 0.95));
-    leads = addLeads(leads, tWaveLeads(tt, qrsT + 0.24, 0.26, 0.04));
+    // His / AV capture: HV-like latency, narrow QRS, retrograde P just after the QRS
+    const qrsMu = 0.375;
+    const qrsEnd = Math.min(0.64, qrsMu + mapQrsSec(0.09) / mapCycleSec + 0.04);
+    leads = addLeads(leads, qrsLeads(tt, qrsMu, 0.024 * (mapQrsSec(0.09) / 0.09), 0.95));
+    leads = addLeads(leads, scaleLeads(gauss(tt, 0.45, 0.022, 0.12), projectCardiacVector(1, RETRO_P_AXIS)));
+    leads = addLeads(leads, tWaveLeads(tt, 0.615, 0.26, 0.045));
     return pack(
       leads,
       phaseFor(tt, [
-        { start: 0.08, end: 0.13, phase: `Pace spike · ${site.name}`, active: [site.segmentId], mark: "QRS" },
-        { start: 0.22, end: 0.42, phase: "Junctional / His capture · narrow QRS", active: ["av", "his", "rbb", "lbb", "purkinjeR", "purkinjeL", "myocardiumV"], mark: "QRS" },
-        { start: 0.32, end: 0.42, phase: "Retrograde atrial activation", active: ["internodal", "myocardiumA"], mark: "P" },
-        { start: 0.45, end: 0.75, phase: "Repolarization", active: ["myocardiumV"], mark: "T" },
+        { start: 0.295, end: 0.34, phase: `Pace spike · ${site.name} · HV latency`, active: [site.segmentId, "his"], mark: "QRS" },
+        { start: 0.34, end: qrsEnd, phase: "Junctional / His capture · narrow QRS, retrograde P", active: ["his", "rbb", "lbb", "purkinjeR", "purkinjeL", "myocardiumV"], mark: "QRS" },
+        { start: qrsEnd, end: 0.705, phase: "Repolarization", active: ["myocardiumV"], mark: "T" },
       ]),
     );
   }
 
-  if (kind === "accessory") {
-    const delta =
-      gauss(tt, 0.22, 0.025, 0.25) + gauss(tt, 0.28, 0.03, 0.5) + gauss(tt, 0.34, 0.028, 0.35);
-    leads = addLeads(
-      leads,
-      scaleLeads(delta, {
-        I: 0.7,
-        II: 0.55,
-        III: 0.2,
-        aVR: -0.55,
-        aVL: 0.5,
-        aVF: 0.35,
-        V1: 0.85,
-        V2: 0.9,
-        V3: 0.75,
-        V4: 0.7,
-        V5: 0.65,
-        V6: 0.6,
-      }),
-    );
-    leads = addLeads(leads, wideQrsLeads(tt, 0.38, 0.7));
-    leads = addLeads(leads, tWaveLeads(tt, 0.64, -0.3, 0.05));
-    return pack(
-      leads,
-      phaseFor(tt, [
-        { start: 0.08, end: 0.13, phase: `Pace spike · ${site.name}`, active: ["accessory"], mark: "PR" },
-        { start: 0.2, end: 0.48, phase: "Preexcited fusion QRS", active: ["accessory", "myocardiumV", "purkinjeL"], mark: "QRS" },
-        { start: 0.42, end: 0.75, phase: "Secondary ST–T", active: ["myocardiumV"], mark: "T" },
-      ]),
-    );
-  }
-
-  // Ventricular morphologies
-  if (kind === "rightVent") {
-    leads = addLeads(leads, lbbbMorphQrs(tt, qrsT, 1.0));
-    leads = addLeads(
-      leads,
-      scaleLeads(gauss(tt, qrsT + 0.35, 0.05, 0.35), {
-        I: -0.65,
-        II: -0.35,
-        III: 0.25,
-        aVR: 0.5,
-        aVL: -0.55,
-        aVF: -0.1,
-        V1: 0.8,
-        V2: 0.7,
-        V3: 0.2,
-        V4: -0.3,
-        V5: -0.65,
-        V6: -0.75,
-      }),
-    );
-  } else if (kind === "leftVent") {
-    leads = addLeads(leads, rbbbMorphQrs(tt, qrsT, 1.0));
-    leads = addLeads(
-      leads,
-      scaleLeads(gauss(tt, qrsT + 0.35, 0.05, 0.32), {
-        I: 0.35,
-        II: 0.4,
-        III: 0.3,
-        aVR: -0.35,
-        aVL: 0.15,
-        aVF: 0.35,
-        V1: -0.65,
-        V2: -0.5,
-        V3: -0.15,
-        V4: 0.3,
-        V5: 0.5,
-        V6: 0.55,
-      }),
-    );
-  } else {
-    leads = addLeads(leads, pacedQrsLeads(tt, qrsT, 1.0));
-    leads = addLeads(
-      leads,
-      scaleLeads(gauss(tt, qrsT + 0.34, 0.05, 0.3), {
-        I: -0.65,
-        II: -0.3,
-        III: 0.2,
-        aVR: 0.45,
-        aVL: -0.55,
-        aVF: -0.05,
-        V1: 0.7,
-        V2: 0.6,
-        V3: 0.15,
-        V4: -0.3,
-        V5: -0.65,
-        V6: -0.75,
-      }),
-    );
-  }
-
+  // Ventricular, bundle-branch, Purkinje, or accessory capture (VVI timing).
+  // The QRS axis points from the site toward the ventricular mass; T is discordant.
+  const axis = site.axis ?? RV_APICAL_AXIS;
+  const conductionCapture = kind === "rightVent" || kind === "leftVent";
+  const qrsSec = mapQrsSec(conductionCapture ? 0.13 : 0.16);
+  const qrsMu = spike + MYO_SPIKE_TO_QRS;
+  const qrsEnd = Math.min(0.72, qrsMu + qrsSec / mapCycleSec + 0.04);
+  const tMu = Math.min(0.78, qrsEnd + 0.14);
+  const tEnd = tMu + 0.11;
+  leads = addLeads(leads, pacedQrsLeads(tt, qrsMu, 1.0, mapCycleSec, qrsSec, axis));
+  leads = addLeads(leads, pacedTLeads(tt, tMu, axis, 0.32, 0.055));
+  const label =
+    kind === "rightVent"
+      ? "Right-sided capture · LBBB-like QRS"
+      : kind === "leftVent"
+        ? "Left-sided capture · RBBB-like QRS"
+        : kind === "accessory"
+          ? "Accessory insertion capture · fully preexcited QRS"
+          : "Ventricular myocardial capture · wide QRS";
   return pack(
     leads,
     phaseFor(tt, [
-      { start: 0.08, end: 0.13, phase: `Pace spike · ${site.name}`, active: [site.segmentId, "myocardiumV"], mark: "QRS" },
-      {
-        start: 0.22,
-        end: 0.5,
-        phase:
-          kind === "rightVent"
-            ? "RV capture · LBBB-like QRS"
-            : kind === "leftVent"
-              ? "LV capture · RBBB-like QRS"
-              : "Ventricular capture · wide QRS",
-        active: [site.segmentId, "purkinjeR", "purkinjeL", "myocardiumV"],
-        mark: "QRS",
-      },
-      { start: 0.48, end: 0.58, phase: "ST", active: ["myocardiumV"], mark: "ST" },
-      { start: 0.58, end: 0.85, phase: "Discordant T", active: ["myocardiumV"], mark: "T" },
+      { start: 0.175, end: 0.2, phase: `Pace spike · ${site.name}`, active: [site.segmentId], mark: "QRS" },
+      { start: 0.2, end: qrsEnd, phase: label, active: [site.segmentId, "purkinjeR", "purkinjeL", "myocardiumV"], mark: "QRS" },
+      { start: qrsEnd, end: Math.min(0.85, qrsEnd + 0.1), phase: "ST", active: ["myocardiumV"], mark: "ST" },
+      { start: Math.min(0.85, qrsEnd + 0.1), end: tEnd, phase: "Discordant T", active: ["myocardiumV"], mark: "T" },
     ]),
   );
 }

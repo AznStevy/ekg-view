@@ -1,0 +1,869 @@
+{
+  "version": 1,
+  "landmarks": {
+    "sa": [-0.6955686751596305, 0.35362174716039263, 0.2962228948985189],
+    "saSup": [-0.6647, 0.3977, 0.2662],
+    "saInf": [-0.7184, 0.2484, 0.3458],
+    "av": [-0.31067281815992864, -0.08873485752506517, 0.0507814262248841],
+    "hisPen": [-0.24228588424876701, -0.13248589650678214, 0.07927685965326897],
+    "hisBranch": [-0.1551268274332185, -0.19060864627502938, 0.11176486572118988],
+    "lbbOrigin": [0.3124219240031665, -0.5302162023426393, 0.2718997505629475],
+    "lafTip": [0.9475545044399126, -0.6849477942035219, 0.7822325437139733],
+    "lpfTip": [0.648142659840728, -0.8430137576791809, -0.3734644823663254],
+    "lpfMid": [0.48556976107539573, -0.7989310775178998, 0.3676425482245702],
+    "lpfBottom": [0.8167776178919124, -1.0514852397386614, 0.44531167499874846],
+    "septalTip": [0.3493308766903798, -0.741573726618705, 0.22140936550676635],
+    "rbbMid": [0.2248816415889813, -0.7190125739722831, 0.3419483727979698],
+    "rbbApex": [0.5235918756867245, -1.1878831953332494, 0.5832806016337188],
+    "modBand": [-0.61203862161219, -0.6521031226231244, 0.6326986356235454],
+    "purkRTip": [-0.5932774266713298, -0.5276147987799445, 0.6895728988222727],
+    "purkLAntBase": [1.0011715045012188, -0.3468834894230363, 0.4767635666367658],
+    "ctiLat": [-0.8451, -0.1899, 0.2859],
+    "ctiMed": [-0.3474, -0.1372, 0.0551],
+    "septSup": [-0.2934, 0.1768, 0.0526],
+    "roofLat": [-0.6523, 0.3613, 0.3028],
+    "antRa": [-0.5997, 0.3191, 0.367],
+    "ant2": [-0.3468, 0.2306, 0.2387],
+    "midRa": [-0.3674, 0.2776, 0.1738],
+    "postHigh": [-0.7473, 0.2015, 0.2479],
+    "postMid": [-0.7836, 0.1113, 0.2314],
+    "postIn": [-0.3564, -0.1145, 0.0774],
+    "csOs": [-0.3425, -0.1536, 0.041],
+    "bachRa": [-0.4498, 0.4459, 0.1954],
+    "bachMid": [-0.2707, 0.3486, -0.1639],
+    "bachLa": [0.3769, 0.3332, -0.1742],
+    "lvApex": [0.933001659840728, -0.9229937576791809, 0.7146355176336746],
+    "lvLateral": [1.0565900829829356, -0.43636302809197874, 0.2501153194862107],
+    "lvPosterior": [0.34362814215686277, -0.1626440539215686, -0.5228569346405227],
+    "lvAnterior": [0.7248949361275452, -0.47090416825565723, 0.780185017288078],
+    "rvApex": [0.6594339602895867, -1.1662411671415687, 0.6348682730888204],
+    "rvLateral": [-0.6659693957497621, -0.5287777683875539, 0.3175069156387687],
+    "rvInferior": [-0.13312659712230215, -1.051170726618705, 0.544307309352518],
+    "sulcus0": [-0.695, 0.2161, 0.3416],
+    "sulcus1": [-0.767, 0.0771, 0.3301],
+    "sulcus2": [-0.8122, -0.0178, 0.2891],
+    "laPost": [0.3118, 0.0645, -0.3703],
+    "raFree": [-0.7526, 0.1773, 0.3566],
+    "lvPostBase": [0.45439114215686277, -0.19928605392156862, -0.5283439346405228],
+    "lvSeptApex": [0.350278420714181, -1.0380331555453688, 0.065862110745727],
+    "rvAntMid": [-0.16149159712230216, -0.417561726618705, 1.0357193093525179],
+    "lvAntLatBase": [1.022194010987776, -0.36249491028922487, 0.39824403778427564],
+    "lvAntAsc1": [1.0534343936424426, -0.6041277615783067, 0.5706595037369916],
+    "rvAsc1": [-0.35269959712230214, -0.8679607266187049, 0.7117073093525179],
+    "lvAntLow": [0.9849619617925188, -0.765149004061518, 0.7304308726033004],
+    "lvAntFork": [0.7954973683427473, -0.5720689854174309, 0.8249739013119685],
+    "lvAntBaseFork": [0.9979919656965412, -0.4463254719801643, 0.6179665137841859],
+    "lvLatFork": [1.028027600571917, -0.44931965320799516, 0.5277443915574146],
+    "ant1a": [0.9271977048013268, -0.8145986322602325, 0.781375379292803],
+    "ant1b": [1.0816168064048515, -0.7072643044580775, 0.4633144489550196],
+    "ant1a1": [0.8176674311039044, -0.6580171917099008, 0.8375867432841794],
+    "ant1a2": [0.6315575235588152, -0.6132842506558679, 0.7560315318473565],
+    "ant1b1": [0.8959464491231892, -0.2909105761854012, 0.6140691356136422],
+    "ant1b2": [0.9852819760436855, -0.25331164948898194, 0.16295121091373133],
+    "ant2a": [0.9962312731688482, -0.5168998036349843, 0.65701940234151],
+    "ant2b": [0.922591803871187, -0.24528547205552728, 0.48826894103621893],
+    "ant3a": [0.7576746597674414, -0.34130018848158405, 0.7254109464948695],
+    "ant3b": [0.7506345669015626, -0.22248027820959312, 0.6349090107744164],
+    "ant4a": [0.8701756462511346, -0.3421513113269477, 0.6955639042506383],
+    "ant4b": [0.81606721244294, -0.15241419166497497, 0.49914022300088445],
+    "inf1a": [0.9136180841651493, -0.6852654730579558, -0.18436534761233586],
+    "inf1b": [1.0754063374595495, -0.6558404611773756, 0.17625890190352642],
+    "inf1a1": [0.9047287700990888, -0.5443531110560483, -0.20610984897167323],
+    "inf1a2": [0.9230139836407996, -0.3636293560668471, -0.15932813851363672],
+    "inf1b1": [1.0756635438575493, -0.5253799722564129, 0.21513371839782566],
+    "inf1b2": [1.022194010987776, -0.36249491028922487, 0.39824403778427564],
+    "inf2a": [0.93, -0.18, -0.01],
+    "inf2b": [0.99, -0.25, 0.16],
+    "post1a": [0.24760936906798003, -0.11979008087645954, -0.4653449108360096],
+    "post1b": [0.5384300104157278, -0.13620314248845627, -0.3696896634916874],
+    "rv1a": [-0.18001847035753826, -0.8994402568314621, 0.8048923064067195],
+    "rv1b": [-0.5014724831221153, -0.8901127977827916, 0.40258245198167814],
+    "rv1a1": [-0.20643292222123497, -0.7322145027760848, 0.921664692290026],
+    "rv1a2": [-0.3284646894076668, -0.6609405024005179, 0.8806894247282806],
+    "rv2a": [-0.5243686582227408, -0.5971678073373161, 0.7700052509922968],
+    "rv2b": [-0.6176089906139595, -0.7040479309978058, 0.5718520667989974],
+    "rv3a": [-0.5122207117880988, -0.25912759863947343, 0.6846743409869899],
+    "rv3b": [-0.6193915723823454, -0.3979078934192726, 0.555158112876204],
+    "rv1b1": [-0.5575912197465135, -0.7742059120993438, 0.6012542319701433],
+    "rv1b2": [-0.5463367529955303, -0.730338371093038, 0.3322785482870083],
+    "rbbOut": [0.40742492248242573, -1.1822795574835827, 0.496277144057518],
+    "rv4a": [0.11890820273564562, -1.0239743491032989, 0.8080213174803288],
+    "rv4b": [0.3314524034755559, -0.9108564110817873, 0.25739907163403963],
+    "rv4a1": [0.06766040287769784, -0.6638257266187051, 1.057295309352518],
+    "rv4a2": [-0.14354259712230216, -0.812253726618705, 0.923189309352518],
+    "rv4b1": [-0.113, -0.842, 0.429],
+    "rv4b2": [-0.124, -0.844, 0.265],
+    "post2a": [0.731600204777344, -0.5176011166341483, -0.3914783445299927],
+    "post2b": [0.7990219231584966, -0.5647439023640575, -0.33777084157588483],
+    "post2a1": [0.7662935402561883, -0.411169182088027, -0.3435137252328261],
+    "post2a2": [0.8321374017221924, -0.4375896037915379, -0.28562426762103993],
+    "post2b1": [0.7247616953326537, -0.2687236304799507, -0.33646472259232657],
+    "post2b2": [0.8418675478822266, -0.364016298173208, -0.25914291230561576],
+    "cti1": [-0.488, -0.1169, 0.3468],
+    "cti2": [-0.3811, -0.0939, 0.1254],
+    "septMid": [-0.3206, -0.0361, 0.0592],
+    "roofMid": [-0.3722, 0.3297, 0.1441]
+  },
+  "branches": [
+    {
+      "id": "internodal",
+      "name": "Anterior internodal tract",
+      "radiusStart": 0.028,
+      "radiusEnd": 0.016,
+      "points": [{"landmark": "sa"}, {"landmark": "antRa"}, {"landmark": "ant2"}, {"landmark": "av"}]
+    },
+    {
+      "id": "internodal",
+      "name": "Bachmann bundle",
+      "radiusStart": 0.03,
+      "radiusEnd": 0.018,
+      "points": [{"landmark": "sa"}, {"landmark": "bachRa"}, {"landmark": "bachMid"}, {"landmark": "bachLa"}]
+    },
+    {
+      "id": "internodal",
+      "name": "Middle internodal tract",
+      "radiusStart": 0.022,
+      "radiusEnd": 0.014,
+      "points": [{"landmark": "sa"}, {"landmark": "midRa"}, {"landmark": "av"}]
+    },
+    {
+      "id": "internodal",
+      "name": "Posterior internodal (Thorel)",
+      "radiusStart": 0.024,
+      "radiusEnd": 0.014,
+      "points": [{"landmark": "sa"}, {"landmark": "postHigh"}, {"landmark": "postMid"}, {"landmark": "postIn"}, {"landmark": "av"}]
+    },
+    {
+      "id": "internodal",
+      "name": "SA node extension (sulcus)",
+      "radiusStart": 0.032,
+      "radiusEnd": 0.018,
+      "points": [{"landmark": "saSup"}, {"landmark": "sa"}, {"landmark": "saInf"}]
+    },
+    {
+      "id": "flutter",
+      "name": "Cavotricuspid isthmus",
+      "radiusStart": 0.008,
+      "radiusEnd": 0.007,
+      "points": [{"landmark": "ctiLat"}, {"landmark": "cti1"}, {"landmark": "cti2"}, {"landmark": "ctiMed"}]
+    },
+    {
+      "id": "flutter",
+      "name": "Septal ascending limb",
+      "radiusStart": 0.008,
+      "radiusEnd": 0.007,
+      "points": [{"landmark": "ctiMed"}, {"landmark": "septMid"}, {"landmark": "septSup"}]
+    },
+    {
+      "id": "flutter",
+      "name": "RA roof",
+      "radiusStart": 0.008,
+      "radiusEnd": 0.007,
+      "points": [{"landmark": "septSup"}, {"landmark": "roofMid"}, {"landmark": "roofLat"}]
+    },
+    {
+      "id": "flutter",
+      "name": "Crista terminalis (descending)",
+      "radiusStart": 0.008,
+      "radiusEnd": 0.007,
+      "points": [{"landmark": "roofLat"}, {"landmark": "sulcus0"}, {"landmark": "sulcus1"}, {"landmark": "sulcus2"}, {"landmark": "ctiLat"}]
+    },
+    {
+      "id": "his",
+      "name": "Penetrating His bundle",
+      "radiusStart": 0.015,
+      "radiusEnd": 0.014,
+      "points": [{"landmark": "av"}, {"landmark": "hisPen"}]
+    },
+    {
+      "id": "his",
+      "name": "Branching His bundle",
+      "radiusStart": 0.014,
+      "radiusEnd": 0.013,
+      "points": [{"landmark": "hisPen"}, {"landmark": "hisBranch"}]
+    },
+    {
+      "id": "rbb",
+      "name": "Right bundle branch",
+      "radiusStart": 0.012,
+      "radiusEnd": 0.007,
+      "points": [
+        {"landmark": "hisBranch"},
+        {"bend": [-0.007472365547191104, -0.3484185976178492, 0.26050378571117083]},
+        {"landmark": "rbbMid"},
+        {"landmark": "rbbApex"}
+      ]
+    },
+    {
+      "id": "rbb",
+      "name": "Moderator band",
+      "radiusStart": 0.008,
+      "radiusEnd": 0.005,
+      "points": [
+        {"landmark": "rbbMid"},
+        {"bend": [-0.194, -0.81, 0.5]},
+        {"landmark": "modBand"}
+      ]
+    },
+    {
+      "id": "lbb",
+      "name": "Left bundle (cascade)",
+      "radiusStart": 0.048,
+      "radiusEnd": 0.032,
+      "points": [
+        {"landmark": "hisBranch"},
+        {"bend": [0.0652180155504618, -0.3219126063745853, 0.15879697195570142]},
+        {"landmark": "lbbOrigin"}
+      ]
+    },
+    {
+      "id": "lbb",
+      "name": "Left septal fascicle",
+      "radiusStart": 0.012,
+      "radiusEnd": 0.007,
+      "points": [
+        {"landmark": "lbbOrigin"},
+        {"bend": [0.30990818195432746, -0.6275284082502625, 0.2472377804528933]},
+        {"landmark": "septalTip"}
+      ]
+    },
+    {
+      "id": "lbba",
+      "name": "Left anterior fascicle",
+      "radiusStart": 0.026,
+      "radiusEnd": 0.014,
+      "points": [
+        {"landmark": "lbbOrigin"},
+        {"bend": [0.3566428104151903, -0.5424552519817072, 0.47882767694946854]},
+        {"bend": [0.5407333350727475, -0.5839362645523014, 0.689771678194276]},
+        {"bend": [0.6315575235588152, -0.6132842506558679, 0.7560315318473565]},
+        {"landmark": "lafTip"}
+      ]
+    },
+    {
+      "id": "lbbp",
+      "name": "Left posterior fascicle",
+      "radiusStart": 0.042,
+      "radiusEnd": 0.018,
+      "points": [
+        {"landmark": "lbbOrigin"},
+        {"landmark": "lpfMid"},
+        {"landmark": "lpfBottom"},
+        {"bend": [0.756, -1.024, 0.13]},
+        {"bend": [0.6758408868837559, -0.9607729404384779, -0.22181357992785045]},
+        {"landmark": "lpfTip"}
+      ]
+    },
+    {
+      "id": "purkinjeR",
+      "name": "RV free wall Purkinje · ascending",
+      "radiusStart": 0.006,
+      "radiusEnd": 0.003,
+      "points": [{"landmark": "rvInferior"}, {"landmark": "rvAsc1"}, {"landmark": "purkRTip"}]
+    },
+    {
+      "id": "purkinjeR",
+      "name": "RV free wall Purkinje · inferior",
+      "radiusStart": 0.006,
+      "radiusEnd": 0.003,
+      "points": [
+        {"landmark": "rbbApex"},
+        {"landmark": "rbbOut"},
+        {"bend": [0.20678840287769784, -1.159980726618705, 0.48432230935251797]},
+        {"landmark": "rvInferior"}
+      ]
+    },
+    {
+      "id": "purkinjeR",
+      "name": "RV apical Purkinje",
+      "radiusStart": 0.006,
+      "radiusEnd": 0.003,
+      "points": [
+        {"landmark": "rbbApex"},
+        {"bend": [0.5194192864991136, -1.1788236518094277, 0.58256354472425]},
+        {"landmark": "rvApex"}
+      ]
+    },
+    {
+      "id": "purkinjeR",
+      "name": "RV septal Purkinje",
+      "radiusStart": 0.006,
+      "radiusEnd": 0.003,
+      "points": [{"landmark": "rbbMid"}, {"landmark": "rbbApex"}]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV anterior Purkinje · lateral",
+      "radiusStart": 0.008,
+      "radiusEnd": 0.003,
+      "points": [{"landmark": "lafTip"}, {"landmark": "lvAntFork"}, {"landmark": "lvAnterior"}]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV anterolateral Purkinje · base",
+      "radiusStart": 0.009,
+      "radiusEnd": 0.0035,
+      "points": [{"landmark": "lafTip"}, {"landmark": "lvAntBaseFork"}, {"landmark": "purkLAntBase"}]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV lateral Purkinje · mid wall",
+      "radiusStart": 0.011,
+      "radiusEnd": 0.004,
+      "points": [{"landmark": "lafTip"}, {"landmark": "lvLatFork"}, {"landmark": "lvLateral"}]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV posterolateral Purkinje",
+      "radiusStart": 0.01,
+      "radiusEnd": 0.004,
+      "points": [
+        {"landmark": "lpfTip"},
+        {"bend": [0.3791190008362704, -0.26784179926732743, -0.5975114964547712]},
+        {"landmark": "lvPosterior"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV posterior Purkinje · base",
+      "radiusStart": 0.01,
+      "radiusEnd": 0.0035,
+      "points": [
+        {"landmark": "lpfTip"},
+        {"bend": [0.4688188430046683, -0.2678766583339127, -0.5515259409118052]},
+        {"landmark": "lvPostBase"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV septal Purkinje",
+      "radiusStart": 0.006,
+      "radiusEnd": 0.0025,
+      "points": [
+        {"landmark": "septalTip"},
+        {"bend": [0.3229303988737521, -0.9095112106302966, 0.21510157620348985]},
+        {"landmark": "lvSeptApex"}
+      ]
+    },
+    {
+      "id": "accessory",
+      "name": "Kent bundle (left lateral)",
+      "radiusStart": 0.015,
+      "radiusEnd": 0.004,
+      "points": [
+        {"landmark": "av"},
+        {"bend": [0.6627430314541112, 0.05976993603883317, 0.014053173868171127]},
+        {"landmark": "purkLAntBase"}
+      ]
+    },
+    {
+      "id": "accessoryR",
+      "name": "Kent bundle (right lateral)",
+      "radiusStart": 0.015,
+      "radiusEnd": 0.004,
+      "points": [
+        {"landmark": "av"},
+        {"bend": [-0.5100109050169767, -0.13651123385635128, 0.32939196879992566]},
+        {"landmark": "purkRTip"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV anterior Purkinje · apex",
+      "radiusStart": 0.008,
+      "radiusEnd": 0.003,
+      "points": [
+        {"landmark": "lafTip"},
+        {"landmark": "lvAntLow"},
+        {"landmark": "lvApex"},
+        {"landmark": "lvAntAsc1"},
+        {"landmark": "lvAntLatBase"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV anterior Purkinje · 1a",
+      "radiusStart": 0.0044,
+      "radiusEnd": 0.0014,
+      "points": [
+        {"landmark": "lvApex"},
+        {"bend": [0.9300996823210275, -0.8687961949697067, 0.7480054484632388]},
+        {"landmark": "ant1a"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV anterior Purkinje · 1b",
+      "radiusStart": 0.0044,
+      "radiusEnd": 0.0014,
+      "points": [
+        {"landmark": "lvApex"},
+        {"bend": [1.0073092331227897, -0.8151290310686292, 0.5889749832943472]},
+        {"landmark": "ant1b"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV anterior Purkinje · 1a1",
+      "radiusStart": 0.003,
+      "radiusEnd": 0.0009,
+      "points": [
+        {"landmark": "ant1a"},
+        {"bend": [0.8724325679526156, -0.7363079119850666, 0.8094810612884912]},
+        {"landmark": "ant1a1"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV anterior Purkinje · 1a2",
+      "radiusStart": 0.003,
+      "radiusEnd": 0.0009,
+      "points": [
+        {"landmark": "ant1a"},
+        {"bend": [0.779377614180071, -0.7139414414580503, 0.7687034555700798]},
+        {"landmark": "ant1a2"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV anterior Purkinje · 1b1",
+      "radiusStart": 0.003,
+      "radiusEnd": 0.0009,
+      "points": [
+        {"landmark": "ant1b"},
+        {"bend": [0.9887816277640203, -0.49908744032173935, 0.5386917922843308]},
+        {"landmark": "ant1b1"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV anterior Purkinje · 1b2",
+      "radiusStart": 0.003,
+      "radiusEnd": 0.0009,
+      "points": [
+        {"landmark": "ant1b"},
+        {"bend": [1.0334493912242686, -0.48028797697352976, 0.31313282993437547]},
+        {"landmark": "ant1b2"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV anterior Purkinje · 2a",
+      "radiusStart": 0.0044,
+      "radiusEnd": 0.0014,
+      "points": [
+        {"landmark": "lvAntAsc1"},
+        {"bend": [1.0248328334056453, -0.5605137826066455, 0.6138394530392508]},
+        {"landmark": "ant2a"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV anterior Purkinje · 2b",
+      "radiusStart": 0.0044,
+      "radiusEnd": 0.0014,
+      "points": [
+        {"landmark": "lvAntAsc1"},
+        {"bend": [0.9880130987568148, -0.424706616816917, 0.5294642223866053]},
+        {"landmark": "ant2b"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV anterior Purkinje · 3a",
+      "radiusStart": 0.0044,
+      "radiusEnd": 0.0014,
+      "points": [
+        {"landmark": "lvAntFork"},
+        {"bend": [0.7765860140550944, -0.4566845869495075, 0.7751924239034189]},
+        {"landmark": "ant3a"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV anterior Purkinje · 3b",
+      "radiusStart": 0.0044,
+      "radiusEnd": 0.0014,
+      "points": [
+        {"landmark": "lvAntFork"},
+        {"bend": [0.773065967622155, -0.397274631813512, 0.7299414560431925]},
+        {"landmark": "ant3b"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV anterior Purkinje · 4a",
+      "radiusStart": 0.0044,
+      "radiusEnd": 0.0014,
+      "points": [
+        {"landmark": "lvLatFork"},
+        {"bend": [0.9491016234115259, -0.39573548226747146, 0.6116541479040265]},
+        {"landmark": "ant4a"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV anterior Purkinje · 4b",
+      "radiusStart": 0.0044,
+      "radiusEnd": 0.0014,
+      "points": [
+        {"landmark": "lvLatFork"},
+        {"bend": [0.9220474065074286, -0.30086692243648505, 0.5134423072791495]},
+        {"landmark": "ant4b"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV inferior Purkinje · 1a",
+      "radiusStart": 0.0044,
+      "radiusEnd": 0.0014,
+      "points": [
+        {"landmark": "lpfBottom"},
+        {"bend": [0.8752475205975225, -0.8855412252567583, 0.14854264062996186]},
+        {"landmark": "inf1a"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV inferior Purkinje · 1b",
+      "radiusStart": 0.0044,
+      "radiusEnd": 0.0014,
+      "points": [
+        {"landmark": "lpfBottom"},
+        {"bend": [0.9561416472447226, -0.8708287193164681, 0.328854765387893]},
+        {"landmark": "inf1b"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV inferior Purkinje · 1a1",
+      "radiusStart": 0.003,
+      "radiusEnd": 0.0009,
+      "points": [
+        {"landmark": "inf1a"},
+        {"bend": [0.909173427132119, -0.6148092920570021, -0.19523759829200454]},
+        {"landmark": "inf1a1"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV inferior Purkinje · 1a2",
+      "radiusStart": 0.003,
+      "radiusEnd": 0.0009,
+      "points": [
+        {"landmark": "inf1a"},
+        {"bend": [0.9183160339029744, -0.5244474145624014, -0.1718467430629863]},
+        {"landmark": "inf1a2"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV inferior Purkinje · 1b1",
+      "radiusStart": 0.003,
+      "radiusEnd": 0.0009,
+      "points": [
+        {"landmark": "inf1b"},
+        {"bend": [1.0755349406585495, -0.5906102167168943, 0.19569631015067604]},
+        {"landmark": "inf1b1"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV inferior Purkinje · 1b2",
+      "radiusStart": 0.003,
+      "radiusEnd": 0.0009,
+      "points": [
+        {"landmark": "inf1b"},
+        {"bend": [1.0488001742236628, -0.5091676857333003, 0.28725146984390104]},
+        {"landmark": "inf1b2"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV inferior Purkinje · 2a",
+      "radiusStart": 0.0044,
+      "radiusEnd": 0.0014,
+      "points": [
+        {"landmark": "inf1b"},
+        {"bend": [1.0027031687297747, -0.41792023058868777, 0.0831294509517632]},
+        {"landmark": "inf2a"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV inferior Purkinje · 2b",
+      "radiusStart": 0.0044,
+      "radiusEnd": 0.0014,
+      "points": [
+        {"landmark": "inf1b"},
+        {"bend": [1.0327031687297747, -0.4529202305886878, 0.1681294509517632]},
+        {"landmark": "inf2b"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV posterior Purkinje · 1a",
+      "radiusStart": 0.0044,
+      "radiusEnd": 0.0014,
+      "points": [
+        {"landmark": "lvPosterior"},
+        {"bend": [0.2956187556124214, -0.14121706739901407, -0.49410092273826617]},
+        {"landmark": "post1a"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV posterior Purkinje · 1b",
+      "radiusStart": 0.0044,
+      "radiusEnd": 0.0014,
+      "points": [
+        {"landmark": "lvPosterior"},
+        {"bend": [0.4410290762862953, -0.14942359820501244, -0.4462732990661051]},
+        {"landmark": "post1b"}
+      ]
+    },
+    {
+      "id": "purkinjeR",
+      "name": "RV free wall Purkinje · 1a",
+      "radiusStart": 0.0044,
+      "radiusEnd": 0.0014,
+      "points": [
+        {"landmark": "rvInferior"},
+        {"bend": [-0.1565725337399202, -0.9753054917250835, 0.6745998078796187]},
+        {"landmark": "rv1a"}
+      ]
+    },
+    {
+      "id": "purkinjeR",
+      "name": "RV free wall Purkinje · 1b",
+      "radiusStart": 0.0044,
+      "radiusEnd": 0.0014,
+      "points": [
+        {"landmark": "rvInferior"},
+        {"bend": [-0.31729954012220873, -0.9706417622007483, 0.4734448806670981]},
+        {"landmark": "rv1b"}
+      ]
+    },
+    {
+      "id": "purkinjeR",
+      "name": "RV free wall Purkinje · 1a1",
+      "radiusStart": 0.003,
+      "radiusEnd": 0.0009,
+      "points": [
+        {"landmark": "rv1a"},
+        {"bend": [-0.19322569628938663, -0.8158273798037734, 0.8632784993483728]},
+        {"landmark": "rv1a1"}
+      ]
+    },
+    {
+      "id": "purkinjeR",
+      "name": "RV free wall Purkinje · 1a2",
+      "radiusStart": 0.003,
+      "radiusEnd": 0.0009,
+      "points": [
+        {"landmark": "rv1a"},
+        {"bend": [-0.26215620190740124, -0.7595744829678723, 0.8473049361936855]},
+        {"landmark": "rv1a2"}
+      ]
+    },
+    {
+      "id": "purkinjeR",
+      "name": "RV free wall Purkinje · 1b1",
+      "radiusStart": 0.003,
+      "radiusEnd": 0.0009,
+      "points": [
+        {"landmark": "rv1b"},
+        {"bend": [-0.5295318514343144, -0.8321593549410677, 0.5019183419759107]},
+        {"landmark": "rv1b1"}
+      ]
+    },
+    {
+      "id": "purkinjeR",
+      "name": "RV free wall Purkinje · 1b2",
+      "radiusStart": 0.003,
+      "radiusEnd": 0.0009,
+      "points": [
+        {"landmark": "rv1b"},
+        {"bend": [-0.5405736819668447, -0.8340146048772403, 0.3371673483138108]},
+        {"landmark": "rv1b2"}
+      ]
+    },
+    {
+      "id": "purkinjeR",
+      "name": "RV free wall Purkinje · 2a",
+      "radiusStart": 0.0044,
+      "radiusEnd": 0.0014,
+      "points": [
+        {"landmark": "rvAsc1"},
+        {"bend": [-0.4385341276725215, -0.7325642669780106, 0.7408562801724073]},
+        {"landmark": "rv2a"}
+      ]
+    },
+    {
+      "id": "purkinjeR",
+      "name": "RV free wall Purkinje · 2b",
+      "radiusStart": 0.0044,
+      "radiusEnd": 0.0014,
+      "points": [
+        {"landmark": "rvAsc1"},
+        {"bend": [-0.4851542938681308, -0.7860043288082554, 0.6417796880757576]},
+        {"landmark": "rv2b"}
+      ]
+    },
+    {
+      "id": "purkinjeR",
+      "name": "RV free wall Purkinje · 3a",
+      "radiusStart": 0.0044,
+      "radiusEnd": 0.0014,
+      "points": [
+        {"landmark": "purkRTip"},
+        {"bend": [-0.5527490692297143, -0.393371198709709, 0.6871236199046313]},
+        {"landmark": "rv3a"}
+      ]
+    },
+    {
+      "id": "purkinjeR",
+      "name": "RV free wall Purkinje · 3b",
+      "radiusStart": 0.0044,
+      "radiusEnd": 0.0014,
+      "points": [
+        {"landmark": "purkRTip"},
+        {"bend": [-0.6063344995268376, -0.46276134609960856, 0.6223655058492383]},
+        {"landmark": "rv3b"}
+      ]
+    },
+    {
+      "id": "purkinjeR",
+      "name": "RV free wall Purkinje · 4a",
+      "radiusStart": 0.0044,
+      "radiusEnd": 0.0014,
+      "points": [
+        {"landmark": "rbbOut"},
+        {"bend": [0.22062518845743823, -1.0719921013586666, 0.6686445256565543]},
+        {"landmark": "rv4a"}
+      ]
+    },
+    {
+      "id": "purkinjeR",
+      "name": "RV free wall Purkinje · 4b",
+      "radiusStart": 0.0044,
+      "radiusEnd": 0.0014,
+      "points": [
+        {"landmark": "rbbOut"},
+        {"bend": [0.3694386629789908, -1.046567984282685, 0.3768381078457788]},
+        {"landmark": "rv4b"}
+      ]
+    },
+    {
+      "id": "purkinjeR",
+      "name": "RV free wall Purkinje · 4a1",
+      "radiusStart": 0.003,
+      "radiusEnd": 0.0009,
+      "points": [
+        {"landmark": "rv4a"},
+        {"bend": [0.10630479814096394, -0.8838309799830681, 0.9463693040981807]},
+        {"landmark": "rv4a1"}
+      ]
+    },
+    {
+      "id": "purkinjeR",
+      "name": "RV free wall Purkinje · 4a2",
+      "radiusStart": 0.003,
+      "radiusEnd": 0.0009,
+      "points": [
+        {"landmark": "rv4a"},
+        {"bend": [-0.060587272783774654, -0.8758523226168753, 0.8530059536277952]},
+        {"landmark": "rv4a2"}
+      ]
+    },
+    {
+      "id": "purkinjeR",
+      "name": "RV free wall Purkinje · 4b1",
+      "radiusStart": 0.003,
+      "radiusEnd": 0.0009,
+      "points": [
+        {"landmark": "rv4b"},
+        {"bend": [0.10922620173777794, -0.8764282055408936, 0.3431995358170198]},
+        {"landmark": "rv4b1"}
+      ]
+    },
+    {
+      "id": "purkinjeR",
+      "name": "RV free wall Purkinje · 4b2",
+      "radiusStart": 0.003,
+      "radiusEnd": 0.0009,
+      "points": [
+        {"landmark": "rv4b"},
+        {"bend": [0.10372620173777794, -0.8774282055408936, 0.2611995358170198]},
+        {"landmark": "rv4b2"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV posterior Purkinje · 2a",
+      "radiusStart": 0.0044,
+      "radiusEnd": 0.0014,
+      "points": [
+        {"landmark": "lpfTip"},
+        {"bend": [0.689871432309036, -0.6803074371566646, -0.38247141344815905]},
+        {"landmark": "post2a"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV posterior Purkinje · 2b",
+      "radiusStart": 0.0044,
+      "radiusEnd": 0.0014,
+      "points": [
+        {"landmark": "lpfTip"},
+        {"bend": [0.7235822914996124, -0.7038788300216192, -0.3556176619711051]},
+        {"landmark": "post2b"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV posterior Purkinje · 2a1",
+      "radiusStart": 0.003,
+      "radiusEnd": 0.0009,
+      "points": [
+        {"landmark": "post2a"},
+        {"bend": [0.7489468725167662, -0.46438514936108766, -0.36749603488140936]},
+        {"landmark": "post2a1"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV posterior Purkinje · 2a2",
+      "radiusStart": 0.003,
+      "radiusEnd": 0.0009,
+      "points": [
+        {"landmark": "post2a"},
+        {"bend": [0.7818688032497683, -0.4775953602128431, -0.3385513060755163]},
+        {"landmark": "post2a2"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV posterior Purkinje · 2b1",
+      "radiusStart": 0.003,
+      "radiusEnd": 0.0009,
+      "points": [
+        {"landmark": "post2b"},
+        {"bend": [0.7618918092455751, -0.4167337664220041, -0.3371177820841057]},
+        {"landmark": "post2b1"}
+      ]
+    },
+    {
+      "id": "purkinjeL",
+      "name": "LV posterior Purkinje · 2b2",
+      "radiusStart": 0.003,
+      "radiusEnd": 0.0009,
+      "points": [
+        {"landmark": "post2b"},
+        {"bend": [0.8204447355203617, -0.46438010026863275, -0.2984568769407503]},
+        {"landmark": "post2b2"}
+      ]
+    }
+  ]
+}
+

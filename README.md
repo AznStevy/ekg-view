@@ -17,7 +17,6 @@ This is an **educational tool** only. It is not medical advice, not a diagnostic
 - **Orbit** the 3D view (drag) · scroll to zoom
 - **Findings** panel: select a rhythm / block pattern
 - **Rate**: set ventricular rate (bpm)
-- **Vectors** (`V`): mean P/QRS/T vectors
 - **Field** (`F`): myocardial vector field; AV fibrous plane is an insulator (His is the only bridge)
 - **Leads** (`L`): RA/LA/LL/RL + V1–V6 electrode positions in space
 - Traveling white impulse moves down the conduction pathways with the cycle

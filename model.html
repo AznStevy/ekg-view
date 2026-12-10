@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Conduction modeler</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Outfit:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <div id="app">
+      <aside id="panel">
+        <header>
+          <h1>Conduction modeler</h1>
+          <p>
+            Drag nodes, Q/E or axis Z for depth. Hover a node for its name.
+            This page is not the teaching app.
+          </p>
+        </header>
+
+        <section>
+          <label class="row">
+            Heart
+            <input id="heart-opacity" type="range" min="0" max="80" value="28" />
+          </label>
+          <label class="check"><input id="snap" type="checkbox" /> Snap to surface</label>
+          <label class="check"><input id="solo" type="checkbox" /> Solo selected branch</label>
+          <label class="check"><input id="all-bends" type="checkbox" /> Show all bend points</label>
+          <label class="check"><input id="all-nodes" type="checkbox" checked /> Show all nodes</label>
+          <label class="check"><input id="show-flutter" type="checkbox" /> Flutter / CTI</label>
+          <label class="check"><input id="show-purk" type="checkbox" checked /> Purkinje</label>
+          <label class="check"><input id="show-kent" type="checkbox" /> Kent bundles</label>
+        </section>
+
+        <section>
+          <h2>Move axis</h2>
+          <div id="axis-btns" class="axis-btns">
+            <button type="button" data-axis="view" class="active">View</button>
+            <button type="button" data-axis="x">X</button>
+            <button type="button" data-axis="y">Y</button>
+            <button type="button" data-axis="z">Z</button>
+          </div>
+        </section>
+
+        <section>
+          <h2>Selected</h2>
+          <div id="sel-name" class="muted">Click a tract or handle</div>
+          <div id="topology" class="topo"></div>
+          <label class="name-row">
+            Name
+            <input id="node-name" type="text" placeholder="Node or branch name" />
+          </label>
+          <div class="xyz">
+            <label>X <input id="px" type="number" step="0.01" /></label>
+            <label>Y <input id="py" type="number" step="0.01" /></label>
+            <label>
+              Z
+              <span class="z-row">
+                <button id="z-minus" type="button" title="Z −">−</button>
+                <input id="pz" type="number" step="0.01" />
+                <button id="z-plus" type="button" title="Z +">+</button>
+              </span>
+            </label>
+          </div>
+          <div class="btns">
+            <button id="add-node" type="button">Add node</button>
+            <button id="rename" type="button">Rename</button>
+            <button id="del-node" type="button">Delete node</button>
+            <button id="add-bend" type="button">Add bend</button>
+            <button id="del-bend" type="button">Delete point</button>
+            <button id="snap-one" type="button">Snap</button>
+            <button id="new-branch" type="button">New branch</button>
+            <button id="del-branch" type="button">Delete branch</button>
+            <button id="connect" type="button">Connect nodes</button>
+          </div>
+        </section>
+
+        <section>
+          <h2>Landmarks</h2>
+          <div id="landmark-list" class="list"></div>
+        </section>
+
+        <section>
+          <h2>Branches</h2>
+          <div id="branch-list" class="list"></div>
+        </section>
+
+        <section class="io">
+          <button id="export" type="button">Download JSON</button>
+          <button id="copy" type="button">Copy JSON</button>
+          <button id="copy-ts" type="button">Copy landmarks TS</button>
+          <label class="file">
+            Import JSON
+            <input id="import" type="file" accept="application/json,.json" />
+          </label>
+          <button id="reset" type="button" class="danger">Reset to seed</button>
+        </section>
+      </aside>
+      <canvas id="view"></canvas>
+      <div id="hover-label" hidden></div>
+      <div id="sel-label" hidden></div>
+      <div id="hint">
+        Drag a node · arrows in the current axis · Q/E = Z (post/ant) · Shift
+        fine · Shift-click a node to join it to the selected branch
+      </div>
+    </div>
+    <script type="module" src="/src/conductionModeler.ts"></script>
+  </body>
+</html>

@@ -9,15 +9,37 @@ import {
   isAtrialSeg,
   isVentricularSeg,
   scaleIfNsrPaper,
-  PURKINJE_L_LAF_CURVES,
-  PURKINJE_L_LPF_CURVES,
+  purkinjeLBlockedByFascicle,
+  DEFAULT_PATHWAY_CURVE_LAYOUT,
+  makePathwayCurveLayout,
+  type PathwayCurveLayout,
   type PathwayProbePoint,
+  type PurkinjeFan,
 } from "./pathwayTiming";
 import {
   FIELD_ELLIPSOID,
   buildSeptumWallGeometry,
+  inSeptum,
   projectOntoMyocardialShell,
+  projectOntoSeptum,
 } from "./heartEllipsoid";
+import {
+  ANATOMIC_LANDMARKS,
+  createAnatomicHeartGroup,
+  layOnAtrialWall,
+  surfaceChain,
+  type HeartStyle,
+  type Pt,
+} from "./anatomicHeart";
+import {
+  seedConductionLayout,
+  organicBranchPoints,
+  resolveBranchPoints,
+  roundSharpTractCorners,
+  type BranchLayout,
+  type ConductionLayout,
+  type Vec3,
+} from "./conductionLayout";
 
 export {
   FIELD_ELLIPSOID,
@@ -419,8 +441,6 @@ const LAF_TIP: [number, number, number] = [0.5, -0.72, 0.24];
  * outward-spreading LV Purkinje arbor.
  */
 const LPF_TIP: [number, number, number] = [0.6, -0.84, -0.28];
-/** Mid-LPF · inferior LV before the distal free-wall fan. */
-const LPF_MID: [number, number, number] = [0.36, -0.66, -0.14];
 /**
  * Small left septal fascicle tip — mid-septal cord from the LBB cascade
  * (third fascicle / septal branch of the left system).
@@ -432,9 +452,8 @@ const PURK_L_ANT_BASE_RAW: [number, number, number] = [0.52, -0.58, 0.24];
 /** Distal tip of RV free-wall Purkinje · superior (right Kent ventricular insertion).
  *  Slightly anterior of the extreme lateral wall so Kent can arc in without a kink. */
 const PURK_R_FW_SUP_TIP: [number, number, number] = [-0.64, -0.34, 0.27];
-/** RBB mid-septal point — stays in the cavity / endocardial plane (not wall-nudged). */
-const RBB_MID: [number, number, number] = [-0.08, -0.55, 0.18];
-const RBB_APEX: [number, number, number] = [-0.18, -0.95, 0.32];
+/** Lowest right-septal point that still lies on the septum (further down folds back at the rim). */
+const RBB_RIM: [number, number, number] = [-0.12, -0.84, 0.18];
 const MOD_BAND_END: [number, number, number] = [-0.48, -0.62, 0.48];
 
 /** Endocardial free-wall shell — Kent tracts hug this (just outside cavity, in the wall). */
@@ -452,6 +471,324 @@ const LV_ENDO_N2 = FIELD_ELLIPSOID.innerLimit * 1.62;
 function lvEndo(p: [number, number, number]): [number, number, number] {
   const s = projectOntoMyocardialShell(p, LV_ENDO_N2);
   const x = Math.max(s[0]!, p[0]!);
+  if (x === s[0]) return s;
+  return projectOntoMyocardialShell([x, s[1]!, s[2]!], LV_ENDO_N2);
+}
+
+const _ellA = new THREE.Vector3();
+const _ellB = new THREE.Vector3();
+const _ellD = new THREE.Vector3();
+
+/** Unit direction in ellipsoid space, and the radius scale √(n²). */
+function ellipsoidDirection(p: [number, number, number], out: THREE.Vector3): number {
+  const { center, radius } = FIELD_ELLIPSOID;
+  out.set((p[0] - center.x) / radius.x, (p[1] - center.y) / radius.y, (p[2] - center.z) / radius.z);
+  const len = out.length();
+  if (len < 1e-8) {
+    out.set(0, -1, 0);
+    return 0;
+  }
+  out.multiplyScalar(1 / len);
+  return len;
+}
+
+function fromEllipsoidDirection(dir: THREE.Vector3, n2: number): [number, number, number] {
+  const { center, radius } = FIELD_ELLIPSOID;
+  const s = Math.sqrt(Math.max(1e-6, n2));
+  return [center.x + dir.x * s * radius.x, center.y + dir.y * s * radius.y, center.z + dir.z * s * radius.z];
+}
+
+/** Shortest-arc blend of two unit directions. */
+function slerpUnit(a: THREE.Vector3, b: THREE.Vector3, t: number, out: THREE.Vector3): THREE.Vector3 {
+  const dot = THREE.MathUtils.clamp(a.dot(b), -1, 1);
+  const theta = Math.acos(dot);
+  if (theta < 1e-4) return out.copy(a);
+  const s = Math.sin(theta);
+  return out
+    .copy(a)
+    .multiplyScalar(Math.sin((1 - t) * theta) / s)
+    .addScaledVector(b, Math.sin(t * theta) / s);
+}
+
+/**
+ * One smooth arc on the ellipsoid between two points. Depth eases from the
+ * start shell to the end shell so the tract stays on the wall instead of
+ * chording through the cavity.
+ */
+function ellipsoidArc(
+  from: [number, number, number],
+  to: [number, number, number],
+  steps: number,
+  minN2?: number,
+): [number, number, number][] {
+  const nA = ellipsoidDirection(from, _ellA);
+  const nB = ellipsoidDirection(to, _ellB);
+  const n2A = nA * nA;
+  const n2B = nB * nB;
+  // Hold the free-wall shell only through the middle of the span. The ends stay
+  // exactly on the authored points so the next tract meets this one.
+  const floor = minN2 != null && !inSeptum(from) && !inSeptum(to) ? minN2 : undefined;
+  const out: [number, number, number][] = [];
+  const n = Math.max(2, steps);
+  for (let i = 0; i <= n; i++) {
+    const u = i / n;
+    slerpUnit(_ellA, _ellB, u, _ellD);
+    let n2 = n2A + (n2B - n2A) * u;
+    if (floor != null) {
+      const mid = Math.sin(Math.PI * u);
+      n2 += (Math.max(n2, floor) - n2) * mid;
+    }
+    out.push(fromEllipsoidDirection(_ellD, n2));
+  }
+  out[0] = [from[0], from[1], from[2]];
+  out[out.length - 1] = [to[0], to[1], to[2]];
+  return out;
+}
+
+/** Ellipsoid-normalized coordinates. n² < innerLimit is cavity; the wall is outside that. */
+function ellOf(p: [number, number, number]): [number, number, number] {
+  const { center, radius } = FIELD_ELLIPSOID;
+  return [(p[0] - center.x) / radius.x, (p[1] - center.y) / radius.y, (p[2] - center.z) / radius.z];
+}
+
+function n2Of(p: [number, number, number]): number {
+  const e = ellOf(p);
+  return e[0] * e[0] + e[1] * e[1] + e[2] * e[2];
+}
+
+/**
+ * A point in the myocardium at this height and longitude.
+ * Height is kept, so the tract cannot be flung at the apex by a radial scale.
+ */
+function onMyocardium(theta: number, ey: number, n2: number): [number, number, number] {
+  const { center, radius } = FIELD_ELLIPSOID;
+  const eyClamped = THREE.MathUtils.clamp(ey, -Math.sqrt(n2) * 0.96, Math.sqrt(n2) * 0.96);
+  const h = Math.sqrt(Math.max(1e-4, n2 - eyClamped * eyClamped));
+  return [
+    center.x + h * Math.cos(theta) * radius.x,
+    center.y + eyClamped * radius.y,
+    center.z + h * Math.sin(theta) * radius.z,
+  ];
+}
+
+function wrapAngle(d: number): number {
+  if (d > Math.PI) return d - Math.PI * 2;
+  if (d < -Math.PI) return d + Math.PI * 2;
+  return d;
+}
+
+/**
+ * Arc on the myocardial shell between two wall points. Constant depth, so the
+ * tract follows the ellipsoid instead of cutting the cavity. A small bow toward
+ * the free wall opens Purkinje into petals.
+ */
+function shellLerp(
+  from: [number, number, number],
+  to: [number, number, number],
+  shellN2: number,
+  steps: number,
+  petal: number,
+): [number, number, number][] {
+  const a = ellOf(from);
+  const b = ellOf(to);
+  const thA = Math.atan2(a[2], a[0]);
+  const thB = Math.atan2(b[2], b[0]);
+  const dth = wrapAngle(thB - thA);
+  const prefer = b[0] >= 0 ? 0 : Math.PI;
+  const bowSign = Math.sign(wrapAngle(prefer - (thA + dth * 0.5))) || (b[0] >= 0 ? 1 : -1);
+  // The bow has to stay gentler than the trip to the tip, or the petal hooks back.
+  const bow = Math.min(petal, Math.abs(dth) * 0.28 + Math.abs(b[1] - a[1]) * 0.12);
+  const out: [number, number, number][] = [];
+  const n = Math.max(16, steps);
+  for (let i = 0; i <= n; i++) {
+    const u = i / n;
+    const s = petal > 0 ? Math.pow(u, 0.65) : u * u * (3 - 2 * u);
+    const th = thA + dth * s + bowSign * Math.sin(Math.PI * s) * bow;
+    const ey = a[1] + (b[1] - a[1]) * s;
+    out.push(onMyocardium(th, ey, shellN2));
+  }
+  out[0] = [from[0], from[1], from[2]];
+  out[out.length - 1] = [to[0], to[1], to[2]];
+  return dedupePoints(out, 0.004);
+}
+
+/**
+ * Short step off the septal sheet onto the myocardial shell at the same height.
+ * Scaling the whole ray out of the center is what threw the fascicles at the apex.
+ */
+function peelOntoWall(
+  from: [number, number, number],
+  face: -1 | 1,
+  shellN2: number,
+): { exit: [number, number, number]; shellStart: [number, number, number] } {
+  let exit = from;
+  let bestN = n2Of(from);
+  for (let i = 1; i <= 8; i++) {
+    const q = onSeptum(
+      [from[0] + face * 0.055 * i, from[1] - 0.018 * i, from[2] + face * 0.012 * i],
+      face,
+    );
+    const n = n2Of(q);
+    if (i > 2 && n + 0.02 < bestN) break;
+    exit = q;
+    if (n > bestN) bestN = n;
+    if (n >= FIELD_ELLIPSOID.innerLimit * 0.9) break;
+  }
+  const e = ellOf(exit);
+  const shellStart = onMyocardium(Math.atan2(e[2], e[0]), e[1], shellN2);
+  return { exit, shellStart };
+}
+
+/** Fascicle: a short septal stem, then one arc along the LV wall to the tip. */
+function shellArc(
+  from: [number, number, number],
+  to: [number, number, number],
+  shellN2: number,
+  steps = 36,
+): [number, number, number][] {
+  const { exit, shellStart } = peelOntoWall(from, 1, shellN2);
+  const stem = septalFaceArc(from, exit, 1, 8);
+  const lift = densifyLinear([exit, shellStart]);
+  const wall = shellLerp(shellStart, to, shellN2, steps, 0);
+  return dedupePoints([...stem, ...lift.slice(1), ...wall.slice(1)], 0.004);
+}
+
+/** Purkinje petal on the wall. A deep start peels off the septum first. */
+function ellipsoidBow(
+  from: [number, number, number],
+  to: [number, number, number],
+  shellN2: number,
+  steps = 40,
+  face: -1 | 1 = 1,
+): [number, number, number][] {
+  if (n2Of(from) >= shellN2 * 0.82) return shellLerp(from, to, shellN2, steps, 0.3);
+  const { exit, shellStart } = peelOntoWall(from, face, shellN2);
+  const stem = septalFaceArc(from, exit, face, 8);
+  const lift = densifyLinear([exit, shellStart]);
+  const petal = shellLerp(shellStart, to, shellN2, steps, 0.3);
+  return dedupePoints([...stem, ...lift.slice(1), ...petal.slice(1)], 0.004);
+}
+
+function septalFacePoint(
+  from: [number, number, number],
+  to: [number, number, number],
+  face: -1 | 1,
+  u: number,
+): [number, number, number] {
+  if (u <= 0) return [from[0], from[1], from[2]];
+  if (u >= 1) return [to[0], to[1], to[2]];
+  return onSeptum(
+    [
+      from[0] + (to[0] - from[0]) * u,
+      from[1] + (to[1] - from[1]) * u,
+      from[2] + (to[2] - from[2]) * u,
+    ],
+    face,
+  );
+}
+
+/** One curve on a septal face. Cartesian control points past the rim fold backward. */
+function septalFaceArc(
+  from: [number, number, number],
+  to: [number, number, number],
+  face: -1 | 1,
+  steps = 28,
+): [number, number, number][] {
+  const out: [number, number, number][] = [];
+  for (let i = 0; i <= steps; i++) out.push(septalFacePoint(from, to, face, i / steps));
+  return dedupePoints(out);
+}
+
+function dedupePoints(pts: [number, number, number][], minStep = 0.006): [number, number, number][] {
+  const out: [number, number, number][] = [];
+  for (const p of pts) {
+    const prev = out[out.length - 1];
+    if (prev && Math.hypot(p[0] - prev[0], p[1] - prev[1], p[2] - prev[2]) < minStep) continue;
+    out.push(p);
+  }
+  return out.length >= 2 ? out : pts;
+}
+
+/** Even samples along each straight span — septal bundles stay on the plane they were built on. */
+function densifyLinear(points: [number, number, number][]): [number, number, number][] {
+  if (points.length < 2) return points;
+  const out: [number, number, number][] = [];
+  for (let i = 0; i < points.length - 1; i++) {
+    const a = points[i]!;
+    const b = points[i + 1]!;
+    const dist = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+    const steps = Math.max(2, Math.min(16, Math.round(dist / 0.06)));
+    for (let s = i === 0 ? 0 : 1; s <= steps; s++) {
+      const u = s / steps;
+      out.push([a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u, a[2] + (b[2] - a[2]) * u]);
+    }
+  }
+  return dedupePoints(out);
+}
+
+/** Chain control points into one continuous ellipsoid arc. */
+function geodesicChain(
+  points: [number, number, number][],
+  minN2?: number,
+): [number, number, number][] {
+  if (points.length < 2) return points;
+  const out: [number, number, number][] = [];
+  for (let i = 0; i < points.length - 1; i++) {
+    const a = points[i]!;
+    const b = points[i + 1]!;
+    const dist = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+    const steps = Math.max(3, Math.min(24, Math.round(dist / 0.05)));
+    const span = ellipsoidArc(a, b, steps, minN2);
+    for (let j = i === 0 ? 0 : 1; j < span.length; j++) out.push(span[j]!);
+  }
+  return dedupePoints(out);
+}
+
+class PolylineCurve3 extends THREE.Curve<THREE.Vector3> {
+  readonly points: THREE.Vector3[];
+  constructor(pts: [number, number, number][]) {
+    super();
+    this.points = pts.map((p) => new THREE.Vector3(p[0], p[1], p[2]));
+    this.arcLengthDivisions = Math.max(48, this.points.length * 2);
+  }
+  getPoint(t: number, optionalTarget?: THREE.Vector3): THREE.Vector3 {
+    const target = optionalTarget ?? new THREE.Vector3();
+    const pts = this.points;
+    const n = Math.max(1, pts.length - 1);
+    const x = THREE.MathUtils.clamp(t, 0, 1) * n;
+    const i = Math.min(n - 1, Math.floor(x));
+    const next = pts[i + 1] ?? pts[i]!;
+    return target.copy(pts[i]!).lerp(next, x - i);
+  }
+}
+
+/**
+ * Climb on the shell by angle and height. A straight lerp cuts across the cavity
+ * and into the other ventricle.
+ */
+function shellClimb(
+  project: (p: [number, number, number]) => [number, number, number],
+  from: [number, number, number],
+  to: [number, number, number],
+  pinEnd = false,
+): [number, number, number][] {
+  const end = pinEnd ? to : project(to);
+  // Septal twigs stay in the slab. A radial arc would lift them off the septum.
+  if (project === asIs) return densifyLinear([from, end]);
+  return dedupePoints(ellipsoidArc(from, end, 20, LV_ENDO_N2));
+}
+
+const asIs = (p: [number, number, number]): [number, number, number] => p;
+
+/** Sit a descending bundle on the septal endocardium (left face +1, right face −1). */
+function onSeptum(p: [number, number, number], face: -1 | 1): [number, number, number] {
+  return projectOntoSeptum(p, face);
+}
+
+/** RV free-wall endocardium — keeps the point on the patient's right. */
+function rvEndo(p: [number, number, number]): [number, number, number] {
+  const s = projectOntoMyocardialShell(p, LV_ENDO_N2);
+  const x = Math.min(s[0]!, p[0]!);
   if (x === s[0]) return s;
   return projectOntoMyocardialShell([x, s[1]!, s[2]!], LV_ENDO_N2);
 }
@@ -712,8 +1049,8 @@ const PATHS: PathSpec[] = [
     id: "internodal",
     name: "Anterior internodal tract",
     detail: "SA → anterior RA → septum → AV",
-    radiusStart: 0.028,
-    radiusEnd: 0.016,
+    radiusStart: 0.014,
+    radiusEnd: 0.008,
     tubularSegments: 56,
     points: [
       SA,
@@ -728,8 +1065,8 @@ const PATHS: PathSpec[] = [
     id: "internodal",
     name: "Bachmann bundle",
     detail: "Interatrial conduction · superior LA",
-    radiusStart: 0.03,
-    radiusEnd: 0.014,
+    radiusStart: 0.013,
+    radiusEnd: 0.007,
     tubularSegments: 64,
     taperEase: "smootherstep",
     points: [
@@ -745,8 +1082,8 @@ const PATHS: PathSpec[] = [
     id: "internodal",
     name: "Middle internodal tract",
     detail: "Wenckebach · through atrial septum",
-    radiusStart: 0.022,
-    radiusEnd: 0.014,
+    radiusStart: 0.011,
+    radiusEnd: 0.007,
     points: [
       SA,
       [-0.3, 0.45, 0.05],
@@ -758,8 +1095,8 @@ const PATHS: PathSpec[] = [
     id: "internodal",
     name: "Posterior internodal (Thorel)",
     detail: "Crista terminalis → CS ostium → AV",
-    radiusStart: 0.024,
-    radiusEnd: 0.014,
+    radiusStart: 0.012,
+    radiusEnd: 0.007,
     tubularSegments: 56,
     points: [
       SA,
@@ -775,8 +1112,8 @@ const PATHS: PathSpec[] = [
     id: "internodal",
     name: "SA node extension (sulcus)",
     detail: "Crescent along sulcus terminalis",
-    radiusStart: 0.032,
-    radiusEnd: 0.018,
+    radiusStart: 0.014,
+    radiusEnd: 0.008,
     points: [
       [-0.48, 0.68, 0.18],
       SA,
@@ -870,8 +1207,8 @@ const PATHS: PathSpec[] = [
     id: "his",
     name: "Penetrating His bundle",
     detail: "Compact AVN → halo exit · meets dual-pathway split",
-    radiusStart: 0.028,
-    radiusEnd: 0.032,
+    radiusStart: 0.015,
+    radiusEnd: 0.014,
     tubularSegments: 24,
     points: [AV, HIS_PEN],
   },
@@ -879,8 +1216,8 @@ const PATHS: PathSpec[] = [
     id: "his",
     name: "Branching His bundle",
     detail: "From dual-pathway / penetrating junction → bifurcation",
-    radiusStart: 0.032,
-    radiusEnd: 0.028,
+    radiusStart: 0.014,
+    radiusEnd: 0.013,
     tubularSegments: 32,
     points: [HIS_PEN, HIS_BRANCH],
   },
@@ -894,13 +1231,7 @@ const PATHS: PathSpec[] = [
     radiusStart: 0.012,
     radiusEnd: 0.006,
     tubularSegments: 72,
-    points: [
-      HIS_BRANCH,
-      [-0.05, -0.4, 0.08],
-      RBB_MID,
-      [-0.15, -0.72, 0.28],
-      RBB_APEX,
-    ],
+    points: [HIS_BRANCH, onSeptum(RBB_RIM, -1)],
   },
   {
     id: "rbb",
@@ -910,9 +1241,11 @@ const PATHS: PathSpec[] = [
     radiusEnd: 0.005,
     tubularSegments: 40,
     points: [
-      RBB_APEX,
-      [-0.32, -0.88, 0.42],
-      [-0.45, -0.75, 0.52],
+      onSeptum(RBB_RIM, -1),
+      [-0.2, -1.0, 0.34],
+      [-0.3, -0.9, 0.42],
+      [-0.4, -0.76, 0.5],
+      [-0.45, -0.66, 0.5],
       MOD_BAND_END,
     ],
   },
@@ -924,10 +1257,16 @@ const PATHS: PathSpec[] = [
     id: "lbb",
     name: "Left bundle (cascade)",
     detail: "Broad left septal fan under aortic cusp → fascicle split",
-    radiusStart: 0.048,
-    radiusEnd: 0.04,
+    radiusStart: 0.02,
+    radiusEnd: 0.018,
     tubularSegments: 40,
-    points: [HIS_BRANCH, [0.1, -0.32, -0.02], [0.14, -0.36, 0.0], LBB_ORIGIN],
+    taperEase: "smootherstep",
+    points: [
+      HIS_BRANCH,
+      onSeptum([0.1, -0.32, -0.03], 1),
+      onSeptum([0.14, -0.36, -0.02], 1),
+      onSeptum(LBB_ORIGIN, 1),
+    ],
   },
   {
     id: "lbb",
@@ -936,47 +1275,27 @@ const PATHS: PathSpec[] = [
     radiusStart: 0.012,
     radiusEnd: 0.0045,
     tubularSegments: 40,
-    points: [
-      LBB_ORIGIN,
-      [0.16, -0.52, 0.02],
-      [0.14, -0.68, 0.04],
-      [0.13, -0.8, 0.05],
-      SEPTAL_BRANCH_TIP,
-    ],
+    points: [onSeptum(LBB_ORIGIN, 1), [0.15, -0.62, 0.02], SEPTAL_BRANCH_TIP],
   },
   {
     id: "lbba",
     name: "Left anterior fascicle",
     detail: "Thinner fascicle · smooth arc to mid-anterior LV endocardium",
-    radiusStart: 0.026,
+    radiusStart: 0.016,
     radiusEnd: 0.01,
     tubularSegments: 72,
-    // Gradual left–anterior–apical arc (no horizontal→up kink)
-    points: [
-      LBB_ORIGIN,
-      [0.22, -0.46, 0.05],
-      [0.28, -0.52, 0.1],
-      [0.36, -0.58, 0.15],
-      [0.44, -0.66, 0.2],
-      lvEndo(LAF_TIP),
-    ],
+    taperEase: "smootherstep",
+    points: [onSeptum(LBB_ORIGIN, 1), lvEndo(LAF_TIP)],
   },
   {
     id: "lbbp",
     name: "Left posterior fascicle",
     detail: "Thicker fascicle · inferior–lateral LV free wall · main arbor hub",
-    radiusStart: 0.042,
-    radiusEnd: 0.016,
+    radiusStart: 0.018,
+    radiusEnd: 0.012,
     tubularSegments: 72,
-    points: [
-      LBB_ORIGIN,
-      [0.22, -0.48, -0.06],
-      [0.3, -0.56, -0.12],
-      LPF_MID,
-      lvEndo([0.48, -0.72, -0.22]),
-      lvEndo([0.56, -0.8, -0.26]),
-      lvEndo(LPF_TIP),
-    ],
+    taperEase: "smootherstep",
+    points: [onSeptum(LBB_ORIGIN, 1), lvEndo(LPF_TIP)],
   },
 
   // —— RV Purkinje (few fine twigs — not a mirror of LV) ——
@@ -987,12 +1306,8 @@ const PATHS: PathSpec[] = [
     radiusStart: 0.007,
     radiusEnd: 0.0035,
     tubularSegments: 40,
-    points: [
-      MOD_BAND_END,
-      [-0.56, -0.52, 0.42],
-      [-0.6, -0.42, 0.34],
-      PURK_R_FW_SUP_TIP,
-    ],
+    taperEase: "smootherstep",
+    points: shellClimb(rvEndo, MOD_BAND_END, PURK_R_FW_SUP_TIP, true),
   },
   {
     id: "purkinjeR",
@@ -1000,12 +1315,8 @@ const PATHS: PathSpec[] = [
     detail: "Lateral RV endocardium",
     radiusStart: 0.0065,
     radiusEnd: 0.003,
-    points: [
-      MOD_BAND_END,
-      [-0.62, -0.72, 0.4],
-      [-0.6, -0.92, 0.28],
-      [-0.48, -1.05, 0.15],
-    ],
+    taperEase: "smootherstep",
+    points: shellClimb(rvEndo, MOD_BAND_END, [-0.78, -0.16, 0.12]),
   },
   {
     id: "purkinjeR",
@@ -1013,12 +1324,8 @@ const PATHS: PathSpec[] = [
     detail: "Inferior RV",
     radiusStart: 0.006,
     radiusEnd: 0.003,
-    points: [
-      RBB_APEX,
-      [-0.35, -1.05, 0.28],
-      [-0.42, -1.15, 0.15],
-      [-0.38, -1.18, 0.02],
-    ],
+    taperEase: "smootherstep",
+    points: shellClimb(rvEndo, onSeptum(RBB_RIM, -1), [-0.58, -0.2, -0.02]),
   },
   {
     id: "purkinjeR",
@@ -1026,12 +1333,8 @@ const PATHS: PathSpec[] = [
     detail: "RV apex network",
     radiusStart: 0.006,
     radiusEnd: 0.003,
-    points: [
-      RBB_APEX,
-      [-0.22, -1.12, 0.28],
-      [-0.12, -1.2, 0.18],
-      [-0.08, -1.18, 0.05],
-    ],
+    taperEase: "smootherstep",
+    points: shellClimb(rvEndo, onSeptum(RBB_RIM, -1), [-0.22, -0.18, 0.68]),
   },
   {
     id: "purkinjeR",
@@ -1039,12 +1342,12 @@ const PATHS: PathSpec[] = [
     detail: "Sparse right septal twigs",
     radiusStart: 0.006,
     radiusEnd: 0.003,
-    points: [
-      RBB_MID,
-      [-0.1, -0.68, 0.14],
-      [-0.08, -0.88, 0.1],
-      [-0.06, -1.05, 0.04],
-    ],
+    taperEase: "smootherstep",
+    points: shellClimb(
+      asIs,
+      septalFacePoint(HIS_BRANCH, onSeptum(RBB_RIM, -1), -1, 0.5),
+      [-0.04, -0.22, 0.1],
+    ),
   },
 
   // —— LV Purkinje ——
@@ -1054,16 +1357,12 @@ const PATHS: PathSpec[] = [
   {
     id: "purkinjeL",
     name: "LV anterior Purkinje · apex",
-    detail: "From LAF tip · along anterior endocardium toward apex",
+    detail: "From LAF tip · turns at the apex and climbs the anterior wall",
     radiusStart: 0.008,
     radiusEnd: 0.003,
-    tubularSegments: 48,
-    points: [
-      lvEndo(LAF_TIP),
-      lvEndo([0.54, -0.88, 0.2]),
-      lvEndo([0.5, -1.05, 0.1]),
-      lvEndo([0.44, -1.16, 0.02]),
-    ],
+    tubularSegments: 56,
+    taperEase: "smootherstep",
+    points: shellClimb(lvEndo, lvEndo(LAF_TIP), [0.42, -0.18, 0.48]),
   },
   {
     id: "purkinjeL",
@@ -1072,12 +1371,8 @@ const PATHS: PathSpec[] = [
     radiusStart: 0.008,
     radiusEnd: 0.003,
     tubularSegments: 48,
-    points: [
-      lvEndo(LAF_TIP),
-      lvEndo([0.62, -0.74, 0.16]),
-      lvEndo([0.72, -0.8, 0.04]),
-      lvEndo([0.76, -0.92, -0.04]),
-    ],
+    taperEase: "smootherstep",
+    points: shellClimb(lvEndo, lvEndo(LAF_TIP), [0.92, -0.28, 0.05]),
   },
   {
     id: "purkinjeL",
@@ -1086,30 +1381,20 @@ const PATHS: PathSpec[] = [
     radiusStart: 0.009,
     radiusEnd: 0.0035,
     tubularSegments: 56,
+    taperEase: "smootherstep",
     // Follow the free-wall shell basally — never chord through the cavity
-    points: [
-      lvEndo(LAF_TIP),
-      lvEndo([0.52, -0.7, 0.24]),
-      lvEndo([0.54, -0.66, 0.25]),
-      lvEndo([0.53, -0.62, 0.24]),
-      PURK_L_ANT_BASE_TIP,
-    ],
+    points: shellClimb(lvEndo, lvEndo(LAF_TIP), PURK_L_ANT_BASE_TIP, true),
   },
   // LPF: umbrella OUT along the free-wall endocardium (lateral / post / apical)
   {
     id: "purkinjeL",
     name: "LV inferior Purkinje · apex",
-    detail: "From LPF tip · inferior free wall toward apex (outward)",
+    detail: "From LPF tip · turns under the apex and climbs the inferior wall",
     radiusStart: 0.011,
     radiusEnd: 0.004,
     tubularSegments: 56,
-    points: [
-      lvEndo(LPF_TIP),
-      lvEndo([0.64, -0.96, -0.22]),
-      lvEndo([0.66, -1.08, -0.1]),
-      lvEndo([0.6, -1.16, 0.02]),
-      lvEndo([0.52, -1.2, 0.06]),
-    ],
+    taperEase: "smootherstep",
+    points: shellClimb(lvEndo, lvEndo(LPF_TIP), [0.58, -0.22, -0.46]),
   },
   {
     id: "purkinjeL",
@@ -1118,13 +1403,8 @@ const PATHS: PathSpec[] = [
     radiusStart: 0.011,
     radiusEnd: 0.004,
     tubularSegments: 56,
-    points: [
-      lvEndo(LPF_TIP),
-      lvEndo([0.7, -0.82, -0.18]),
-      lvEndo([0.78, -0.74, -0.06]),
-      lvEndo([0.8, -0.62, 0.04]),
-      lvEndo([0.76, -0.5, 0.08]),
-    ],
+    taperEase: "smootherstep",
+    points: shellClimb(lvEndo, lvEndo(LPF_TIP), [0.88, -0.36, -0.18]),
   },
   {
     id: "purkinjeL",
@@ -1133,13 +1413,8 @@ const PATHS: PathSpec[] = [
     radiusStart: 0.01,
     radiusEnd: 0.004,
     tubularSegments: 56,
-    points: [
-      lvEndo(LPF_TIP),
-      lvEndo([0.68, -0.78, -0.36]),
-      lvEndo([0.74, -0.66, -0.38]),
-      lvEndo([0.72, -0.52, -0.32]),
-      lvEndo([0.66, -0.42, -0.24]),
-    ],
+    taperEase: "smootherstep",
+    points: shellClimb(lvEndo, lvEndo(LPF_TIP), [0.62, -0.26, -0.52]),
   },
   {
     id: "purkinjeL",
@@ -1148,27 +1423,19 @@ const PATHS: PathSpec[] = [
     radiusStart: 0.01,
     radiusEnd: 0.0035,
     tubularSegments: 56,
-    points: [
-      lvEndo(LPF_TIP),
-      lvEndo([0.58, -0.72, -0.38]),
-      lvEndo([0.56, -0.58, -0.44]),
-      lvEndo([0.54, -0.46, -0.4]),
-      lvEndo([0.5, -0.36, -0.32]),
-    ],
+    taperEase: "smootherstep",
+    points: shellClimb(lvEndo, lvEndo(LPF_TIP), [0.36, -0.14, -0.36]),
   },
   // One short apical twig from the septal fascicle (no back-up “mid” limb)
   {
     id: "purkinjeL",
     name: "LV septal Purkinje",
-    detail: "From septal fascicle · short mid-septum toward apex",
+    detail: "From septal fascicle · rounds the apex and turns back up the septum",
     radiusStart: 0.006,
     radiusEnd: 0.0025,
-    tubularSegments: 32,
-    points: [
-      SEPTAL_BRANCH_TIP,
-      [0.14, -1.02, 0.04],
-      [0.15, -1.12, 0.01],
-    ],
+    tubularSegments: 40,
+    taperEase: "smootherstep",
+    points: shellClimb(asIs, SEPTAL_BRANCH_TIP, [0.1, -0.28, 0.04]),
   },
 
   // —— Accessory pathways (WPW / AVRT) · left & right Kent ——
@@ -1195,6 +1462,369 @@ const PATHS: PathSpec[] = [
     buildCurve: buildRightKentCurve,
   },
 ];
+
+const PATH_DETAIL = new Map(PATHS.map((p) => [p.name, p.detail]));
+
+function startLandmark(branch: { points: Array<{ landmark: string } | { bend: Vec3 }> }): string | undefined {
+  const first = branch.points[0];
+  return first && "landmark" in first ? first.landmark : undefined;
+}
+
+function endLandmark(branch: { points: Array<{ landmark: string } | { bend: Vec3 }> }): string | undefined {
+  const last = branch.points[branch.points.length - 1];
+  return last && "landmark" in last ? last.landmark : undefined;
+}
+
+function classifyLvPurkinjeFan(name: string, start?: string): PurkinjeFan {
+  const n = name.toLowerCase();
+  if (n.includes("septal")) return "septal";
+  if (
+    start === "lafTip" ||
+    start === "lvAntLow" ||
+    start === "lvAntFork" ||
+    start === "lvAntBaseFork" ||
+    start === "lvLatFork" ||
+    (start != null && start.startsWith("ant"))
+  ) {
+    return "laf";
+  }
+  if (
+    start === "lpfTip" ||
+    start === "lpfBottom" ||
+    start === "lvPostBase" ||
+    (start != null && (start.startsWith("inf") || start.startsWith("post")))
+  ) {
+    return "lpf";
+  }
+  if (n.includes("inferior") || n.includes("posterior")) return "lpf";
+  if (n.includes("anterior") || n.includes("anterolateral") || n.includes("lateral")) return "laf";
+  return "lpf";
+}
+
+function avnrtSpecsAt(av: Vec3, hisPen: Vec3): PathSpec[] {
+  const U = vecUnit(vecSub(hisPen, av));
+  const dist = vecLen(vecSub(hisPen, av));
+  const R = Math.min(AVN_LOOP_R, Math.max(0.03, dist * 0.92));
+  const limb = (side: number): Vec3[] => {
+    let ref: Vec3 = [0, 0, 1];
+    if (Math.abs(vecDot(U, ref)) > 0.85) ref = [1, 0, 0];
+    const N = vecUnit(vecCross(U, ref));
+    const V = vecUnit(vecCross(N, U));
+    const pts: Vec3[] = [];
+    const steps = 18;
+    for (let i = 0; i <= steps; i++) {
+      const a = Math.PI + (i / steps) * Math.PI;
+      const cos = Math.cos(a);
+      const sin = Math.sin(a);
+      pts.push([
+        av[0] + R * (cos * U[0] + side * sin * V[0]),
+        av[1] + R * (cos * U[1] + side * sin * V[1]),
+        av[2] + R * (cos * U[2] + side * sin * V[2]),
+      ]);
+    }
+    pts[0] = vecAdd(av, U, -R);
+    pts[pts.length - 1] = [hisPen[0], hisPen[1], hisPen[2]];
+    return pts;
+  };
+  return [
+    {
+      id: "avnrtSlow",
+      name: "Slow pathway (AVN loop)",
+      detail: "Posteroinferior half-loop · typical anterograde / atypical retrograde limb",
+      radiusStart: 0.0075,
+      radiusEnd: 0.0055,
+      tubularSegments: 64,
+      // V leans anterosuperior, so the −V side is the posteroinferior (CS-ostium) limb.
+      points: limb(1),
+    },
+    {
+      id: "avnrtFast",
+      name: "Fast pathway (AVN loop)",
+      detail: "Anterosuperior half-loop · typical retrograde / atypical anterograde limb",
+      radiusStart: 0.007,
+      radiusEnd: 0.0055,
+      tubularSegments: 64,
+      points: limb(-1),
+    },
+  ];
+}
+
+function branchPts(authored: ConductionLayout, branch: BranchLayout): Pt[] {
+  return resolveBranchPoints(authored, branch).map((p) => [p[0], p[1], p[2]]);
+}
+
+function lerpPt(a: Pt, b: Pt, t: number): Pt {
+  return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+}
+
+function pinEnds(raw: Pt[], walked: Vec3[]): Vec3[] {
+  if (walked.length < 2 || raw.length < 2) return walked;
+  const out = walked.map((p) => [p[0], p[1], p[2]] as Vec3);
+  out[0] = [raw[0]![0], raw[0]![1], raw[0]![2]];
+  const last = raw[raw.length - 1]!;
+  out[out.length - 1] = [last[0], last[1], last[2]];
+  return out;
+}
+
+function pathLength(pts: Array<[number, number, number] | Vec3>): number {
+  let total = 0;
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1]!;
+    const b = pts[i]!;
+    total += Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+  }
+  return total;
+}
+
+function drawBranch(authored: ConductionLayout, branch: BranchLayout): Vec3[] {
+  const raw = branchPts(authored, branch);
+  if (branch.id === "purkinjeL" || branch.id === "purkinjeR") {
+    const walked = surfaceChain(branch.id === "purkinjeL" ? "lv" : "rv", raw, 4);
+    // A wall walk that wanders is harder than the authored route. Keep the short one.
+    if (pathLength(walked) > pathLength(raw) * 1.3) return raw;
+    return pinEnds(raw, walked);
+  }
+  if (branch.id === "rbb" && !/moderator/i.test(branch.name)) return raw;
+  // Straight sheet from the His crest to the fork. Projecting these points onto
+  // the septal mesh sent the ribbon around the right bundle.
+  if (branch.name === "Left bundle (cascade)" || branch.name === "Left septal fascicle") {
+    const a = raw[0]!;
+    const b = raw[raw.length - 1]!;
+    return [a, lerpPt(a, b, 0.5), b];
+  }
+  // Fascicles keep their authored arc (fork → anterior wall, fork → inferior wall)
+  // and pick up a small wall meander. A straight chord from the fork read as a ruler.
+  const drawn = organicBranchPoints(authored, branch);
+  if (branch.id !== "internodal" && branch.id !== "flutter") return drawn;
+  const which = /bachmann/i.test(branch.name) ? "either" : "ra";
+  return layOnAtrialWall(drawn, which);
+}
+
+function anatomicPathSpecs(authored: ConductionLayout): PathSpec[] {
+  const specs: PathSpec[] = [];
+  for (const branch of authored.branches) {
+    // Drawn path: authored points plus the natural meander of wall-running fibres
+    const points = drawBranch(authored, branch);
+    if (points.length < 2) continue;
+    const taper =
+      branch.id === "purkinjeL" ||
+      branch.id === "purkinjeR" ||
+      branch.id === "accessory" ||
+      branch.id === "accessoryR"
+        ? "smootherstep"
+        : "smoothstep";
+    const kent = branch.id === "accessory" || branch.id === "accessoryR";
+    const atrial = branch.id === "internodal";
+    const leftSheet = branch.id === "lbb" || branch.id === "lbba" || branch.id === "lbbp";
+    // His ends near 0.028. The sheet should begin at that caliber and broaden, not step.
+    const radiusStart =
+      branch.name === "Left bundle (cascade)"
+        ? 0.02
+        : branch.id === "lbba"
+          ? 0.016
+          : branch.id === "lbbp"
+            ? 0.02
+            : branch.radiusStart * (atrial ? 0.5 : 1);
+    const radiusEnd =
+      branch.name === "Left bundle (cascade)" ? 0.018 : branch.radiusEnd * (atrial ? 0.5 : 1);
+    specs.push({
+      id: branch.id as SegmentId,
+      name: branch.name,
+      detail: PATH_DETAIL.get(branch.name) ?? branch.name,
+      radiusStart,
+      radiusEnd,
+      tubularSegments: kent ? 96 : Math.max(40, Math.min(140, points.length * 6)),
+      taperEase: leftSheet ? "smootherstep" : taper,
+      points,
+    });
+  }
+  const av = authored.landmarks.av;
+  const hisPen = authored.landmarks.hisPen;
+  if (av && hisPen) {
+    const avnrt = avnrtSpecsAt(av, hisPen);
+    let insertAt = specs.length;
+    for (let i = specs.length - 1; i >= 0; i--) {
+      if (specs[i]!.id === "flutter") {
+        insertAt = i + 1;
+        break;
+      }
+    }
+    specs.splice(insertAt, 0, ...avnrt);
+  }
+  return specs;
+}
+
+function buildAnatomicCurveLayout(authored: ConductionLayout): PathwayCurveLayout {
+  const lvFan = new Map<number, PurkinjeFan>();
+  const rAttach: Record<number, { parentCurve: number; atU: number }> = {};
+  let rbbMidU = 0.5;
+  let lbbSeptalCurve = 1;
+  let lbbCount = 0;
+  for (const branch of authored.branches) {
+    if (branch.id === "rbb") {
+      if (branch.name === "Right bundle branch") {
+        const mid = branch.points.findIndex(
+          (p) => "landmark" in p && p.landmark === "rbbMid",
+        );
+        if (mid >= 0 && branch.points.length > 1) {
+          rbbMidU = mid / (branch.points.length - 1);
+        }
+      }
+    } else if (branch.id === "lbb") {
+      if (branch.name.toLowerCase().includes("septal")) lbbSeptalCurve = lbbCount;
+      lbbCount += 1;
+    }
+  }
+
+  let pL = 0;
+  let pR = 0;
+  let septalIndex = 7;
+  let kentL = 1;
+  let kentR = 0;
+  for (const branch of authored.branches) {
+    if (branch.id === "purkinjeL") {
+      const fan = classifyLvPurkinjeFan(branch.name, startLandmark(branch));
+      lvFan.set(pL, fan);
+      if (fan === "septal") septalIndex = pL;
+      if (branch.name.includes("anterolateral") && branch.name.includes("base")) {
+        kentL = pL;
+      }
+      pL += 1;
+    } else if (branch.id === "purkinjeR") {
+      const start = startLandmark(branch);
+      const end = endLandmark(branch);
+      if (end === "purkRTip") kentR = pR;
+      if (start === "rbbApex") rAttach[pR] = { parentCurve: 0, atU: 1 };
+      else if (start === "rbbMid" || start === "rbbOut") {
+        rAttach[pR] = { parentCurve: 0, atU: rbbMidU };
+      } else if (start === "modBand") {
+        rAttach[pR] = { parentCurve: 1, atU: 1 };
+      }
+      pR += 1;
+    }
+  }
+
+  return makePathwayCurveLayout({
+    lvFan: (ci) => lvFan.get(ci) ?? null,
+    rAttach,
+    rbbIntra: { 1: { parentCurve: 0, atU: rbbMidU } },
+    septalAttach: {
+      curveIndex: septalIndex,
+      parentCurve: lbbSeptalCurve,
+      atU: 1,
+    },
+    kentPurk: { accessory: kentL, accessoryR: kentR },
+  });
+}
+
+/** One His–Purkinje fibre and the fibre it takes off from. */
+type HpsNode = {
+  id: SegmentId;
+  ci: number;
+  len: number;
+  parent: { id: SegmentId; ci: number; atU: number } | null;
+  hasChildren: boolean;
+  /** Arc length from the segment's first fibre to this fibre's start. */
+  segOffset: number;
+};
+
+/** Upstream-first: a takeoff landmark is matched on the proximal tract before a sibling twig. */
+const HPS_PARENT_SEGS: Partial<Record<SegmentId, SegmentId[]>> = {
+  his: ["his"],
+  rbb: ["his", "rbb"],
+  lbb: ["his", "lbb"],
+  lbba: ["lbb"],
+  lbbp: ["lbb"],
+  purkinjeR: ["rbb", "purkinjeR"],
+  purkinjeL: ["lbba", "lbbp", "lbb", "purkinjeL"],
+};
+
+const hpsKey = (id: SegmentId, ci: number) => `${id}:${ci}`;
+
+function nearestU(curve: THREE.Curve<THREE.Vector3>, p: THREE.Vector3): number {
+  const tmp = new THREE.Vector3();
+  let bestU = 0;
+  let bestD = Infinity;
+  const n = 240;
+  for (let i = 0; i <= n; i++) {
+    const u = i / n;
+    const d = curve.getPointAt(u, tmp).distanceToSquared(p);
+    if (d < bestD) {
+      bestD = d;
+      bestU = u;
+    }
+  }
+  return bestU;
+}
+
+/**
+ * Fibre tree from the authored landmarks: each fibre's parent is the upstream
+ * fibre that passes through its starting landmark.
+ */
+function buildHpsTree(
+  authored: ConductionLayout,
+  curveNames: { id: SegmentId; ci: number; name: string }[],
+  curvesBySegment: Map<SegmentId, THREE.Curve<THREE.Vector3>[]>,
+): Map<string, HpsNode> {
+  const tree = new Map<string, HpsNode>();
+  const branchFor = (id: SegmentId, name: string) =>
+    authored.branches.find((b) => b.id === id && b.name === name);
+  const landmarksOf = (id: SegmentId, name: string): string[] =>
+    (branchFor(id, name)?.points ?? []).map((p) => ("landmark" in p ? p.landmark : ""));
+
+  for (const c of curveNames) {
+    if (!HPS_PARENT_SEGS[c.id]) continue;
+    const curve = curvesBySegment.get(c.id)?.[c.ci];
+    if (!curve) continue;
+    tree.set(hpsKey(c.id, c.ci), {
+      id: c.id,
+      ci: c.ci,
+      len: Math.max(1e-3, curve.getLength()),
+      parent: null,
+      hasChildren: false,
+      segOffset: 0,
+    });
+  }
+
+  for (const c of curveNames) {
+    const node = tree.get(hpsKey(c.id, c.ci));
+    if (!node) continue;
+    const start = landmarksOf(c.id, c.name)[0];
+    if (!start) continue;
+    found: for (const pid of HPS_PARENT_SEGS[c.id]!) {
+      for (const pc of curveNames) {
+        if (pc.id !== pid || (pc.id === c.id && pc.ci === c.ci)) continue;
+        const idx = landmarksOf(pc.id, pc.name).indexOf(start);
+        if (idx <= 0) continue;
+        const parentCurve = curvesBySegment.get(pc.id)?.[pc.ci];
+        const childCurve = curvesBySegment.get(c.id)?.[c.ci];
+        if (!parentCurve || !childCurve) continue;
+        const atU = nearestU(parentCurve, childCurve.getPointAt(0, new THREE.Vector3()));
+        node.parent = { id: pc.id, ci: pc.ci, atU };
+        const pn = tree.get(hpsKey(pc.id, pc.ci));
+        if (pn) pn.hasChildren = true;
+        break found;
+      }
+    }
+  }
+
+  const offsetOf = (n: HpsNode, depth = 0): number => {
+    if (!n.parent || n.parent.id !== n.id || depth > 32) return 0;
+    const p = tree.get(hpsKey(n.parent.id, n.parent.ci));
+    return p ? offsetOf(p, depth + 1) + n.parent.atU * p.len : 0;
+  };
+  for (const n of tree.values()) n.segOffset = offsetOf(n);
+  return tree;
+}
+
+function lmOr(
+  authored: ConductionLayout | null,
+  key: string,
+  fallback: [number, number, number],
+): [number, number, number] {
+  const p = authored?.landmarks[key];
+  return p ? [p[0], p[1], p[2]] : fallback;
+}
 
 function makeCurve(points: [number, number, number][]): THREE.Curve<THREE.Vector3> {
   const vecs = points.map(([x, y, z]) => new THREE.Vector3(x, y, z));
@@ -1382,59 +2012,13 @@ function createNode(
   return mesh;
 }
 
-/** Pie-slice sphere whose wedges mirror every branch that meets at this point. */
-function createMultiColorJunction(
-  position: [number, number, number],
-  radius: number,
-  wedges: { color: number; id: SegmentId }[],
-  name: string,
-  detail: string,
-): THREE.Group {
-  const group = new THREE.Group();
-  group.position.set(...position);
-  group.name = name;
-  group.userData.isJunction = true;
-  group.userData.segmentIds = wedges.map((w) => w.id);
-  group.userData.segmentName = name;
-  group.userData.segmentDetail = detail;
-  group.userData.isConduction = true;
-  group.userData.junctionRadius = radius;
-
-  const n = Math.max(1, wedges.length);
-  wedges.forEach((w, i) => {
-    const phi0 = (i / n) * Math.PI * 2 + Math.PI * 0.15;
-    const phiLen = (Math.PI * 2) / n;
-    const mat = new THREE.MeshStandardMaterial({
-      color: w.color,
-      roughness: 0.3,
-      metalness: 0.1,
-      emissive: w.color,
-      emissiveIntensity: 0.4,
-      transparent: true,
-      opacity: 0.95,
-    });
-    const sliceGeo = new THREE.SphereGeometry(radius, 14, 12, phi0, phiLen);
-    const mesh = new THREE.Mesh(sliceGeo, mat);
-    mesh.userData.segmentId = w.id;
-    mesh.userData.segmentName = name;
-    mesh.userData.segmentDetail = detail;
-    mesh.userData.isConduction = true;
-    mesh.userData.isJunctionWedge = true;
-    mesh.userData.baseEmissive = 0.4;
-    mesh.userData.sliceGeo = sliceGeo;
-    mesh.userData.fullGeo = new THREE.SphereGeometry(radius, 20, 16);
-    group.add(mesh);
-  });
-  return group;
-}
-
 /**
  * Myocardial vector-field ellipsoid — see heartEllipsoid.ts (re-exported above).
  * Samples and pathways live in the thick wall between endo and epi.
  */
 
 /** Translucent thick cardiac shell — outer epi + inner endo, hollow cavity + flat septal wall. */
-function createHeartShell(): THREE.Group {
+function createEllipsoidHeartShell(): THREE.Group {
   const group = new THREE.Group();
   group.name = "heartShell";
 
@@ -1478,6 +2062,11 @@ function createHeartShell(): THREE.Group {
   group.add(createSeptumWallMesh());
 
   return group;
+}
+
+function createHeartShell(layout: HeartStyle): THREE.Group {
+  if (layout === "anatomic") return createAnatomicHeartGroup();
+  return createEllipsoidHeartShell();
 }
 
 /** His-aligned septal endo/myocardium — rim on cavity; not a hover target. */
@@ -1528,15 +2117,20 @@ export function applyAnatomicOrientation(target: THREE.Object3D): void {
   target.rotation.y = THREE.MathUtils.degToRad(ANATOMIC_EULER_DEG.y);
 }
 
+const BEAD_CORE = new THREE.Color(0xffffff);
+
 function createPulseSprite(radius = 0.05, color = 0xffffff): THREE.Mesh {
   const mat = new THREE.MeshBasicMaterial({
     color,
     transparent: true,
     opacity: 0.95,
     depthWrite: false,
+    // Beads sit inside the wall; the field overlay is on the wall surface in front.
+    depthTest: false,
   });
   const mesh = new THREE.Mesh(new THREE.SphereGeometry(radius, 12, 10), mat);
   mesh.name = "pulse";
+  mesh.renderOrder = 12;
   mesh.visible = false;
   return mesh;
 }
@@ -1587,41 +2181,233 @@ export type ConductionSystem = {
   setBranchBlocks: (segmentIds: SegmentId[]) => void;
   updateBlockSitePulse: (timeSec: number) => void;
   resetGlow: () => void;
+  layout: HeartStyle;
+  getCurveLayout: () => PathwayCurveLayout;
+  kentVentTip: { left: [number, number, number]; right: [number, number, number] };
 };
 
 type CurveEntry = {
   id: SegmentId;
   curve: THREE.Curve<THREE.Vector3>;
   color: number;
+  radiusStart: number;
+  radiusEnd: number;
+  taperEase: "smoothstep" | "smootherstep";
 };
 
-export function createConductionSystem(): ConductionSystem {
-  const root = new THREE.Group();
-  root.name = "conductionSystem";
+/** Branch thickness at parametric u, using the same taper as the tube mesh. */
+function radiusAlong(
+  radiusStart: number,
+  radiusEnd: number,
+  u: number,
+  ease: "smoothstep" | "smootherstep",
+): number {
+  const t = THREE.MathUtils.clamp(u, 0, 1);
+  const mix =
+    ease === "smootherstep" ? t * t * t * (t * (t * 6 - 15) + 10) : t * t * (3 - 2 * t);
+  return THREE.MathUtils.lerp(radiusStart, radiusEnd, mix);
+}
 
-  const heartShell = createHeartShell();
+const WALL_MEANDER = new Set<SegmentId>(["rbb", "lbb", "lbba", "lbbp", "purkinjeL", "purkinjeR"]);
+
+function smoothEllipsoidWall(spec: PathSpec): PathSpec {
+  if (spec.buildCurve || !WALL_MEANDER.has(spec.id)) return spec;
+  // Moderator crosses the RV cavity on purpose. Keep that course, but draw it as
+  // one polyline so a spline can't open a gap.
+  if (/moderator/i.test(spec.name)) {
+    const laid = densifyLinear(spec.points);
+    return { ...spec, points: laid, buildCurve: () => new PolylineCurve3(laid) };
+  }
+  const points = spec.points;
+  const start = points[0]!;
+  const end = points[points.length - 1]!;
+  // Right bundle: one curve on the septal face. Past-the-rim samples fold the cord.
+  if (spec.id === "rbb") {
+    const laid = septalFaceArc(start, end, -1);
+    return { ...spec, points: laid, buildCurve: () => new PolylineCurve3(laid) };
+  }
+  // Fascicles: one geodesic on the LV endocardium, pinned to the Purkinje origin.
+  if (spec.id === "lbba" || spec.id === "lbbp") {
+    const laid = shellArc(start, end, LV_ENDO_N2);
+    return { ...spec, points: laid, buildCurve: () => new PolylineCurve3(laid) };
+  }
+  // Free-wall Purkinje: one bow on the endocardial shell. The geodesic between
+  // the same ends is nearly a straight chord and ignores the wall's curve.
+  if ((spec.id === "purkinjeL" || spec.id === "purkinjeR") && !/septal/i.test(spec.name)) {
+    const laid = ellipsoidBow(start, end, LV_ENDO_N2, 48, spec.id === "purkinjeR" ? -1 : 1);
+    return {
+      ...spec,
+      points: laid,
+      tubularSegments: Math.max(spec.tubularSegments ?? 48, 80),
+      buildCurve: () => new PolylineCurve3(laid),
+    };
+  }
+  // Septal twigs follow the curved septal face instead of a straight chord.
+  if ((spec.id === "purkinjeL" || spec.id === "purkinjeR") && /septal/i.test(spec.name)) {
+    const laid = septalFaceArc(start, end, spec.id === "purkinjeR" ? -1 : 1, 36);
+    return { ...spec, points: laid, buildCurve: () => new PolylineCurve3(laid) };
+  }
+  const septal = spec.id === "lbb" || /septal/i.test(spec.name);
+  // A shellClimb result is already one arc. Running it through the geodesic
+  // again creases the tube at every sample.
+  const alreadyArc = points.length > 6;
+  const laid = septal
+    ? densifyLinear(points)
+    : alreadyArc
+      ? dedupePoints(points)
+      : geodesicChain(points, LV_ENDO_N2);
+  return {
+    ...spec,
+    points: laid,
+    buildCurve: () => new PolylineCurve3(laid),
+  };
+}
+
+export function createConductionSystem(layout: HeartStyle = "anatomic"): ConductionSystem {
+  const root = new THREE.Group();
+  root.name = layout === "anatomic" ? "conductionSystemAnatomic" : "conductionSystem";
+  const authored = layout === "anatomic" ? seedConductionLayout() : null;
+  const curveLayout =
+    layout === "anatomic" && authored
+      ? buildAnatomicCurveLayout(authored)
+      : DEFAULT_PATHWAY_CURVE_LAYOUT;
+  const pathList = authored
+    ? anatomicPathSpecs(roundSharpTractCorners(authored))
+    : PATHS.map(smoothEllipsoidWall);
+  const A = ANATOMIC_LANDMARKS;
+  const saPt = authored ? lmOr(authored, "sa", A.sa) : SA;
+  const avPt = authored ? lmOr(authored, "av", A.av) : AV;
+  const hisPenPt = authored ? lmOr(authored, "hisPen", A.hisPen) : HIS_PEN;
+  const purkRTipPt = authored ? lmOr(authored, "purkRTip", A.purkRTip) : PURK_R_FW_SUP_TIP;
+  const purkLTipPt = authored ? lmOr(authored, "purkLAntBase", A.purkLAntBase) : PURK_L_ANT_BASE_TIP;
+  const kentVentTip = {
+    left: purkLTipPt,
+    right: purkRTipPt,
+  };
+
+  const heartShell = createHeartShell(layout);
   root.add(heartShell);
 
   const pathways = new THREE.Group();
   pathways.name = "pathways";
 
   const curveEntries: CurveEntry[] = [];
+  const curveNames: { id: SegmentId; ci: number; name: string }[] = [];
   const curvesBySegment = new Map<SegmentId, THREE.Curve<THREE.Vector3>[]>();
+  /** Tube radius of each curve, so an impulse arrow can match the branch it is on. */
+  const radiusByCurve = new Map<string, { start: number; end: number; ease: CurveEntry["taperEase"] }>();
 
-  for (const path of PATHS) {
+  for (const path of pathList) {
     const mesh = createPathMesh(path);
     pathways.add(mesh);
     const curve = mesh.userData.curve as THREE.Curve<THREE.Vector3>;
     const list = curvesBySegment.get(path.id) ?? [];
     mesh.userData.curveIndex = list.length;
+    radiusByCurve.set(`${path.id}:${list.length}`, {
+      start: path.radiusStart,
+      end: path.radiusEnd,
+      ease: path.taperEase ?? "smoothstep",
+    });
     list.push(curve);
     curvesBySegment.set(path.id, list);
-    curveEntries.push({ id: path.id, curve, color: SEGMENT_COLORS[path.id] });
+    curveEntries.push({
+      id: path.id,
+      curve,
+      color: SEGMENT_COLORS[path.id],
+      radiusStart: path.radiusStart,
+      radiusEnd: path.radiusEnd,
+      taperEase: path.taperEase ?? "smoothstep",
+    });
+    curveNames.push({ id: path.id, ci: list.length - 1, name: path.name });
   }
 
-  const saMain = createNode(SA, 0.055, SEGMENT_COLORS.sa, "SA node", "SVC–RA junction · primary pacemaker", "sa");
+  const hpsTree = authored ? buildHpsTree(authored, curveNames, curvesBySegment) : new Map<string, HpsNode>();
+  /** Longest fibre chain inside each segment — the segment's window covers it end to end. */
+  const hpsSegReach = new Map<SegmentId, number>();
+  for (const n of hpsTree.values()) {
+    hpsSegReach.set(n.id, Math.max(hpsSegReach.get(n.id) ?? 0, n.segOffset + n.len));
+  }
+
+  type CurveWin = { t0: number; t1: number; hasChildren: boolean };
+
+  /**
+   * Window for one fibre. Anterograde His–Purkinje fibres start the instant the
+   * parent bead reaches their takeoff and travel at their segment's speed, so a
+   * split reads as one bead continuing into its daughters.
+   */
+  function curveImpulseWindow(
+    b: import("./pathwayTiming").BranchWindow,
+    ci: number,
+    branches: import("./pathwayTiming").BranchWindow[],
+    lesions: Set<SegmentId>,
+    memo: Map<string, CurveWin | null>,
+    depth = 0,
+  ): CurveWin | null {
+    const memoKey = `${b.id}:${ci}:${b.reverse ? "r" : "a"}:${b.t0.toFixed(4)}`;
+    if (memo.has(memoKey)) return memo.get(memoKey)!;
+    const base = effectiveImpulseWindow(b, branches, lesions, ci, undefined, curveLayout);
+    const node = hpsTree.get(hpsKey(b.id, ci));
+    if (!base || !node || b.reverse || b.group === "ectopy" || depth > 24) {
+      const out = base ? { ...base, hasChildren: !!node?.hasChildren } : null;
+      memo.set(memoKey, out);
+      return out;
+    }
+    const reach = hpsSegReach.get(b.id) ?? node.len;
+    const k = Math.max(0.018, b.t1 - b.t0) / Math.max(1e-3, reach);
+    let start = base.t0;
+    const p = node.parent;
+    if (p && p.id === b.id) {
+      const pw = curveImpulseWindow(b, p.ci, branches, lesions, memo, depth + 1);
+      if (pw) start = pw.t0 + p.atU * (pw.t1 - pw.t0);
+    } else if (p && !lesions.has(p.id)) {
+      let parentB: import("./pathwayTiming").BranchWindow | null = null;
+      for (const pb of branches) {
+        if (pb.id !== p.id || pb.reverse) continue;
+        if (pb.curveIndex != null && pb.curveIndex !== p.ci) continue;
+        if (pb.t0 > b.t0 + 1e-6) continue;
+        // Same cascade only — an earlier beat's bundle is not this fibre's parent.
+        if (pb.t1 < b.t0 - 0.05) continue;
+        if (!parentB || pb.t0 > parentB.t0) parentB = pb;
+      }
+      const pw = parentB ? curveImpulseWindow(parentB, p.ci, branches, lesions, memo, depth + 1) : null;
+      if (pw) start = pw.t0 + p.atU * (pw.t1 - pw.t0);
+    }
+    const out = {
+      t0: start,
+      t1: Math.min(0.995, start + Math.max(0.006, node.len * k)),
+      hasChildren: node.hasChildren,
+    };
+    memo.set(memoKey, out);
+    return out;
+  }
+
+  /** A segment-wide window yields a fibre that has its own dedicated window (e.g. Kent tip ray). */
+  function hasDedicatedCurve(
+    branches: import("./pathwayTiming").BranchWindow[],
+    b: import("./pathwayTiming").BranchWindow,
+    ci: number,
+  ): boolean {
+    if (b.curveIndex != null) return false;
+    return branches.some(
+      (x) => x !== b && x.id === b.id && x.curveIndex === ci && !!x.reverse === !!b.reverse,
+    );
+  }
+
+  /** A fibre that feeds daughters hands its bead off at the split — no tip hold. */
+  function tipHoldFor(
+    b: import("./pathwayTiming").BranchWindow,
+    ci: number,
+    win: { hasChildren?: boolean },
+    tipHold: number,
+    holdScale: number,
+  ): number {
+    if (b.reverse || !hpsTree.has(hpsKey(b.id, ci))) return tipHold * holdScale;
+    return win.hasChildren ? 0 : Math.min(tipHold * holdScale, 0.012);
+  }
+
+  const saMain = createNode(saPt, 0.055, SEGMENT_COLORS.sa, "SA node", "SVC–RA junction · primary pacemaker", "sa");
   const saSup = createNode(
-    [-0.48, 0.68, 0.18],
+    authored ? lmOr(authored, "saSup", A.saSup) : [-0.48, 0.68, 0.18],
     0.032,
     SEGMENT_COLORS.sa,
     "SA node (superior pole)",
@@ -1629,7 +2415,7 @@ export function createConductionSystem(): ConductionSystem {
     "sa",
   );
   const saInf = createNode(
-    [-0.55, 0.48, 0.28],
+    authored ? lmOr(authored, "saInf", A.saInf) : [-0.55, 0.48, 0.28],
     0.028,
     SEGMENT_COLORS.sa,
     "SA node (inferior pole)",
@@ -1637,7 +2423,7 @@ export function createConductionSystem(): ConductionSystem {
     "sa",
   );
   const avNode = createNode(
-    AV,
+    avPt,
     AV_R,
     SEGMENT_COLORS.av,
     "AV node",
@@ -1661,108 +2447,13 @@ export function createConductionSystem(): ConductionSystem {
     }),
   );
   avHalo.name = "AV node halo";
-  avHalo.position.set(...AV);
+  avHalo.position.set(...avPt);
   avHalo.visible = false;
   avHalo.userData.isAvHalo = true;
   avHalo.userData.isConduction = false;
   avHalo.renderOrder = 1;
 
-  // Multicolor junction beads — hide tube end-caps / color seams at branch points
-  const junctions: THREE.Group[] = [
-    createMultiColorJunction(
-      HIS_PEN,
-      0.038,
-      [
-        { color: SEGMENT_COLORS.his, id: "his" },
-        { color: 0x9aa4ae, id: "avnrtSlow" },
-        { color: 0xb0b8c0, id: "avnrtFast" },
-      ],
-      "His / AVN loop junction",
-      "Penetrating His meets slow & fast pathways",
-    ),
-    createMultiColorJunction(
-      HIS_BRANCH,
-      0.036,
-      [
-        { color: SEGMENT_COLORS.his, id: "his" },
-        { color: SEGMENT_COLORS.rbb, id: "rbb" },
-        { color: SEGMENT_COLORS.lbb, id: "lbb" },
-      ],
-      "His bifurcation",
-      "Crest of muscular IV septum · His → RBB / LBB",
-    ),
-    createMultiColorJunction(
-      LBB_ORIGIN,
-      0.034,
-      [
-        { color: SEGMENT_COLORS.lbb, id: "lbb" },
-        { color: SEGMENT_COLORS.lbba, id: "lbba" },
-        { color: SEGMENT_COLORS.lbbp, id: "lbbp" },
-      ],
-      "Left bundle fan",
-      "LBB cascade → anterior / posterior / septal fascicles",
-    ),
-    createMultiColorJunction(
-      lvEndo(LAF_TIP),
-      0.022,
-      [
-        { color: SEGMENT_COLORS.lbba, id: "lbba" },
-        { color: SEGMENT_COLORS.purkinjeL, id: "purkinjeL" },
-      ],
-      "LAF–Purkinje junction",
-      "Left anterior fascicle → anterosuperior free-wall Purkinje",
-    ),
-    createMultiColorJunction(
-      lvEndo(LPF_TIP),
-      0.022,
-      [
-        { color: SEGMENT_COLORS.lbbp, id: "lbbp" },
-        { color: SEGMENT_COLORS.purkinjeL, id: "purkinjeL" },
-      ],
-      "LPF–Purkinje junction",
-      "Left posterior fascicle → outward free-wall LV Purkinje",
-    ),
-    createMultiColorJunction(
-      RBB_APEX,
-      0.022,
-      [
-        { color: SEGMENT_COLORS.rbb, id: "rbb" },
-        { color: SEGMENT_COLORS.purkinjeR, id: "purkinjeR" },
-      ],
-      "RBB–Purkinje junction",
-      "Right bundle → RV Purkinje network",
-    ),
-    createMultiColorJunction(
-      MOD_BAND_END,
-      0.02,
-      [
-        { color: SEGMENT_COLORS.rbb, id: "rbb" },
-        { color: SEGMENT_COLORS.purkinjeR, id: "purkinjeR" },
-      ],
-      "Moderator band insertion",
-      "Moderator band → anterior papillary / Purkinje",
-    ),
-    createMultiColorJunction(
-      PURK_L_ANT_BASE_TIP,
-      0.02,
-      [
-        { color: SEGMENT_COLORS.accessory, id: "accessory" },
-        { color: SEGMENT_COLORS.purkinjeL, id: "purkinjeL" },
-      ],
-      "Left Kent–Purkinje tip",
-      "Left-lateral Kent meets LV anterolateral Purkinje · base tip",
-    ),
-    createMultiColorJunction(
-      PURK_R_FW_SUP_TIP,
-      0.02,
-      [
-        { color: SEGMENT_COLORS.accessoryR, id: "accessoryR" },
-        { color: SEGMENT_COLORS.purkinjeR, id: "purkinjeR" },
-      ],
-      "Right Kent–Purkinje tip",
-      "Right-lateral Kent meets RV free-wall Purkinje · superior tip",
-    ),
-  ];
+  const junctions: THREE.Group[] = [];
 
   pathways.add(saMain, saSup, saInf, avNode, avHalo, ...junctions);
   root.add(pathways);
@@ -1846,10 +2537,10 @@ export function createConductionSystem(): ConductionSystem {
 
   // Plane normals ≈ conduction direction at the block level
   const supraMarker = makeBlockMarker(0xff7a4a, "Block · supra-His", [0.15, -0.9, 0.2]);
-  supraMarker.position.set(...AV);
+  supraMarker.position.set(...avPt);
   supraMarker.position.y += 0.02;
   const infraMarker = makeBlockMarker(0xff5e6c, "Block · infra-His", [0.05, -0.95, 0.15]);
-  infraMarker.position.set(...HIS_PEN);
+  infraMarker.position.set(...hisPenPt);
   blockSiteGroup.add(supraMarker, infraMarker);
   root.add(blockSiteGroup);
 
@@ -1954,9 +2645,15 @@ export function createConductionSystem(): ConductionSystem {
     for (const id of unique) {
       const curves = curvesBySegment.get(id);
       if (!curves?.length) continue;
-      // Proximal lesion on primary tract
-      const u = 0.22;
+      // Fascicles: just past the LBB fork so the cut sits on that fascicle alone.
+      // Main bundles: mid-trunk, clear of the His bifurcation.
       const curve = curves[0]!;
+      const fascicle = id === "lbba" || id === "lbbp";
+      const u = fascicle
+        ? Math.min(0.3, 0.07 / Math.max(1e-3, curve.getLength()))
+        : id === "lbb"
+          ? 0.55
+          : 0.3;
       const pt = curve.getPointAt(u);
       const tangent = curve.getTangentAt(u).normalize();
       const marker = makeBranchLesionMarker(
@@ -1964,6 +2661,7 @@ export function createConductionSystem(): ConductionSystem {
         LESION_LABEL[id] ?? `Block · ${id}`,
         tangent,
       );
+      marker.userData.baseScale = fascicle ? 0.65 : 1;
       marker.position.copy(pt);
       branchLesionGroup.add(marker);
 
@@ -2016,19 +2714,21 @@ export function createConductionSystem(): ConductionSystem {
     for (let i = 0; i < branchLesionGroup.children.length; i++) {
       const child = branchLesionGroup.children[i]!;
       const pulse = 0.9 + 0.12 * Math.sin(timeSec * 4.5 + i);
-      child.scale.setScalar(pulse);
+      child.scale.setScalar(pulse * Number(child.userData.baseScale ?? 1));
     }
   }
 
-  const guides = new THREE.Group();
-  guides.name = "anatomyGuides";
-  for (const g of ANATOMY_GUIDES) {
-    guides.add(createGuideMesh(g));
+  if (layout !== "anatomic") {
+    const guides = new THREE.Group();
+    guides.name = "anatomyGuides";
+    for (const g of ANATOMY_GUIDES) {
+      guides.add(createGuideMesh(g));
+    }
+    root.add(guides);
   }
-  root.add(guides);
 
   // Pool of pulses for parallel branch fronts (AVRT expands many Purkinje rays + Kent)
-  const PULSE_POOL = 48;
+  const PULSE_POOL = layout === "anatomic" ? 96 : 48;
   const pulsePool: THREE.Mesh[] = [];
   for (let i = 0; i < PULSE_POOL; i++) {
     const p = createPulseSprite(i === 0 ? 0.052 : 0.038);
@@ -2103,8 +2803,9 @@ export function createConductionSystem(): ConductionSystem {
       if (id === "lbba") return Math.max(engage.laf, engage.left);
       if (id === "lbbp") return Math.max(engage.lpf, engage.left);
       if (id === "purkinjeL") {
-        if (ci != null && PURKINJE_L_LAF_CURVES.has(ci)) return Math.max(engage.laf, engage.left);
-        if (ci != null && PURKINJE_L_LPF_CURVES.has(ci)) return Math.max(engage.lpf, engage.left);
+        const fan = ci != null ? curveLayout.lvFan(ci) : null;
+        if (fan === "laf") return Math.max(engage.laf, engage.left);
+        if (fan === "lpf") return Math.max(engage.lpf, engage.left);
         return Math.max(engage.left, engage.laf, engage.lpf);
       }
       return 0;
@@ -2114,10 +2815,11 @@ export function createConductionSystem(): ConductionSystem {
       // Dimmed “no anterograde” look — still readable, then fills in as myocardium engages
       const a = Math.min(1, Math.max(0, amount));
       const tint = SEGMENT_COLORS[id] ?? 0x889098;
-      mat.color.setHex(0x3a4048).lerp(new THREE.Color(tint), 0.2 + 0.5 * a);
-      mat.emissive.setHex(0x1a1218).lerp(new THREE.Color(tint), 0.4 * a);
-      mat.emissiveIntensity = 0.08 + 0.35 * a;
-      mat.opacity = 0.48 + 0.42 * a;
+      // Capped well below an intact tract so a blocked one never reads as conducting.
+      mat.color.setHex(0x3a4048).lerp(new THREE.Color(tint), 0.2 + 0.25 * a);
+      mat.emissive.setHex(0x1a1218).lerp(new THREE.Color(tint), 0.2 * a);
+      mat.emissiveIntensity = 0.06 + 0.14 * a;
+      mat.opacity = 0.45 + 0.2 * a;
       mat.transparent = true;
     };
 
@@ -2166,12 +2868,7 @@ export function createConductionSystem(): ConductionSystem {
       }
 
       // Distal Purkinje of a blocked fascicle stays dark even though segment id ≠ fascicle
-      if (
-        id === "purkinjeL" &&
-        ci != null &&
-        ((lesions.has("lbba") && !lesions.has("lbbp") && PURKINJE_L_LAF_CURVES.has(ci)) ||
-          (lesions.has("lbbp") && !lesions.has("lbba") && PURKINJE_L_LPF_CURVES.has(ci)))
-      ) {
+      if (id === "purkinjeL" && ci != null && purkinjeLBlockedByFascicle(ci, lesions, curveLayout)) {
         applyPassiveBlock(mat, id, ventPhase ? passiveFor(id, ci) : 0);
         return;
       }
@@ -2184,6 +2881,7 @@ export function createConductionSystem(): ConductionSystem {
         ci,
         lesions,
         opts.cycleSec ?? 0.86,
+        curveLayout,
       );
       if (
         opts.finding === "pvc" &&
@@ -2267,8 +2965,8 @@ export function createConductionSystem(): ConductionSystem {
   function pointOnSegment(id: SegmentId, u: number, curveIndex = 0): THREE.Vector3 | null {
     const curves = curvesBySegment.get(id);
     if (!curves?.length) {
-      if (id === "sa") return new THREE.Vector3(...SA);
-      if (id === "av") return new THREE.Vector3(...AV);
+      if (id === "sa") return new THREE.Vector3(...saPt);
+      if (id === "av") return new THREE.Vector3(...avPt);
       return null;
     }
     const curve = curves[Math.min(curveIndex, curves.length - 1)]!;
@@ -2330,6 +3028,7 @@ export function createConductionSystem(): ConductionSystem {
       reentryFinding,
     };
     const out: import("./pathwayTiming").ActiveFront[] = [];
+    const winMemo = new Map<string, CurveWin | null>();
 
     // Prefer the newest live window per (segment, curve, direction, schedule start)
     // so overlapping wavelets each finish — a later limb must not erase an earlier one.
@@ -2355,7 +3054,6 @@ export function createConductionSystem(): ConductionSystem {
       // Hold at the distal tip long enough that the next wavefront can start
       // behind without making this one vanish mid-tract.
       const tipHold = impulseTipHoldFrac(b.id);
-      const scaledTipHold = tipHold * holdScale;
       // AFib: atrial fronts stay live on TP; ventricles only during QRS/ST/T (or reentry)
       if (!allowVentBalls && isVentricularSeg(b.id) && !(b.id === "his" && mark === "PR" && (opts.active ?? []).includes("his"))) continue;
       if (!impulseBallVisible({ id: b.id, ...ballGate })) continue;
@@ -2386,15 +3084,13 @@ export function createConductionSystem(): ConductionSystem {
               : [];
 
       for (const ci of curveIndices) {
-        if (
-          b.id === "purkinjeL" &&
-          ((lesions.has("lbba") && !lesions.has("lbbp") && PURKINJE_L_LAF_CURVES.has(ci)) ||
-            (lesions.has("lbbp") && !lesions.has("lbba") && PURKINJE_L_LPF_CURVES.has(ci)))
-        ) {
+        if (b.id === "purkinjeL" && purkinjeLBlockedByFascicle(ci, lesions, curveLayout)) {
           continue;
         }
-        const win = effectiveImpulseWindow(b, branches, lesions, ci);
+        if (hasDedicatedCurve(branches, b, ci)) continue;
+        const win = curveImpulseWindow(b, ci, branches, lesions, winMemo);
         if (!win) continue;
+        const scaledTipHold = tipHoldFor(b, ci, win, tipHold, holdScale);
         if (t < win.t0 || t > win.t1 + scaledTipHold) continue;
         const span = Math.max(1e-4, win.t1 - win.t0);
         const progress = Math.min(1, Math.max(0, (t - win.t0) / span));
@@ -2420,11 +3116,23 @@ export function createConductionSystem(): ConductionSystem {
 
     for (const [key, slot] of best) {
       const ci = Number(key.split(":")[1] ?? 0);
-      const { b, progress, u, tipHold: holding } = slot;
+      const { b, progress, tipHold: holding } = slot;
       const uEnd = b.u1 ?? (b.reverse ? 0 : 1);
-      const pt = pointOnSegment(b.id, u, ci);
+      // Prefer the bead that is already on screen so the field crest sits on the
+      // same circle the user sees (schedule u alone runs ahead of the lerped ball).
+      const shown = impulseDisplay.get(key);
+      const u = shown ? shown.u : slot.u;
+      const pt = shown?.pos.clone() ?? pointOnSegment(b.id, u, ci);
       const dir = travelOnSegment(b.id, u, uEnd, ci);
       if (!pt || !dir || dir.lengthSq() < 1e-10) continue;
+      const gauge = radiusByCurve.get(`${b.id}:${ci}`);
+      const radius = gauge
+        ? radiusAlong(gauge.start, gauge.end, u, gauge.ease)
+        : b.id === "sa"
+          ? 0.05
+          : b.id === "av"
+            ? 0.04
+            : 0.012;
       out.push({
         id: b.id,
         pos: [pt.x, pt.y, pt.z],
@@ -2434,6 +3142,7 @@ export function createConductionSystem(): ConductionSystem {
         reverse: !!b.reverse || uEnd < (b.u0 ?? 0),
         curveIndex: ci,
         tipHold: holding,
+        radius,
       });
     }
     return out;
@@ -2475,7 +3184,7 @@ export function createConductionSystem(): ConductionSystem {
 
     // Node anchors
     probes.push({
-      pos: [...SA],
+      pos: [...saPt],
       tangent: [0.4, -0.5, -0.2],
       segmentId: "sa",
       color: SEGMENT_COLORS.sa,
@@ -2484,7 +3193,7 @@ export function createConductionSystem(): ConductionSystem {
       exitT: 0.09,
     });
     probes.push({
-      pos: [...AV],
+      pos: [...avPt],
       tangent: [0.1, -0.9, 0.1],
       segmentId: "av",
       color: SEGMENT_COLORS.av,
@@ -2499,7 +3208,7 @@ export function createConductionSystem(): ConductionSystem {
   /** Smooth ball positions — keyed by schedule limb so concurrent waves finish independently. */
   const impulseDisplay = new Map<
     string,
-    { pos: THREE.Vector3; u: number; id: SegmentId; curveIndex: number; color: number }
+    { pos: THREE.Vector3; u: number; uEnd: number; id: SegmentId; curveIndex: number; color: number }
   >();
 
   function updateImpulse(opts: {
@@ -2534,27 +3243,29 @@ export function createConductionSystem(): ConductionSystem {
       allowVentBalls,
       reentryFinding,
     };
+    const winMemo = new Map<string, CurveWin | null>();
 
     type Desired = {
       key: string;
       id: SegmentId;
       curveIndex: number;
       u: number;
+      uEnd: number;
       color: number;
       priority: number;
     };
     const desired: Desired[] = [];
 
     const ballPriority = (id: SegmentId, ci: number, holding: boolean): number => {
-      // Lower = drawn first (kept when pool is full)
+      // Lower = drawn first (kept when pool is full). Finishing beads stay visible
+      // so a tip-hold is not the first thing dropped from a crowded pool.
       if (id === "accessory" || id === "accessoryR") return 0;
       if (id === "avnrtSlow" || id === "avnrtFast") return 1;
       if (id === "av" || id === "his") return 2;
-      if (id === "lbba" || id === "lbbp" || id === "lbb" || id === "rbb") return 3;
-      // Prefer Kent tip rays over every parallel Purkinje twig tip-hold
-      if (id === "purkinjeL" && ci === 2 && !holding) return 3;
-      if (id === "purkinjeR" && ci === 0 && !holding) return 3;
-      if (id === "purkinjeL" || id === "purkinjeR") return holding ? 8 : 5;
+      if (id === "lbba" || id === "lbbp" || id === "lbb" || id === "rbb") return holding ? 2 : 3;
+      if (id === "purkinjeL" && ci === curveLayout.kentPurk.accessory) return 3;
+      if (id === "purkinjeR" && ci === curveLayout.kentPurk.accessoryR) return 3;
+      if (id === "purkinjeL" || id === "purkinjeR") return holding ? 4 : 5;
       return 6;
     };
 
@@ -2571,15 +3282,11 @@ export function createConductionSystem(): ConductionSystem {
       if (!impulseBallVisible({ id: b.id, ...ballGate })) continue;
       const curves = curvesBySegment.get(b.id);
       const tipHold = impulseTipHoldFrac(b.id);
-      const scaledTipHold = tipHold * holdScale;
 
-      const pushFront = (ci: number, win: { t0: number; t1: number }) => {
+      const pushFront = (ci: number, win: { t0: number; t1: number; hasChildren?: boolean }) => {
+        const scaledTipHold = tipHoldFor(b, ci, win, tipHold, holdScale);
         if (t < win.t0 || t > win.t1 + scaledTipHold) return;
-        if (
-          b.id === "purkinjeL" &&
-          ((lesions.has("lbba") && !lesions.has("lbbp") && PURKINJE_L_LAF_CURVES.has(ci)) ||
-            (lesions.has("lbbp") && !lesions.has("lbba") && PURKINJE_L_LPF_CURVES.has(ci)))
-        ) {
+        if (b.id === "purkinjeL" && purkinjeLBlockedByFascicle(ci, lesions, curveLayout)) {
           return;
         }
         const span = Math.max(1e-4, win.t1 - win.t0);
@@ -2593,6 +3300,7 @@ export function createConductionSystem(): ConductionSystem {
           id: b.id,
           curveIndex: ci,
           u,
+          uEnd,
           color:
             b.id === "avnrtSlow" || b.id === "avnrtFast"
               ? SEGMENT_COLORS.av
@@ -2603,18 +3311,19 @@ export function createConductionSystem(): ConductionSystem {
 
       if (!curves?.length) {
         if (b.id === "sa" || b.id === "av") {
-          const win = effectiveImpulseWindow(b, branches, lesions, 0);
+          const win = effectiveImpulseWindow(b, branches, lesions, 0, undefined, curveLayout);
           if (win) pushFront(0, win);
         }
         continue;
       }
 
       if (b.curveIndex != null) {
-        const win = effectiveImpulseWindow(b, branches, lesions, b.curveIndex);
+        const win = curveImpulseWindow(b, b.curveIndex, branches, lesions, winMemo);
         if (win) pushFront(b.curveIndex, win);
       } else {
         for (let ci = 0; ci < curves.length; ci++) {
-          const win = effectiveImpulseWindow(b, branches, lesions, ci);
+          if (hasDedicatedCurve(branches, b, ci)) continue;
+          const win = curveImpulseWindow(b, ci, branches, lesions, winMemo);
           if (win) pushFront(ci, win);
         }
       }
@@ -2623,9 +3332,8 @@ export function createConductionSystem(): ConductionSystem {
     desired.sort((a, b) => a.priority - b.priority || a.key.localeCompare(b.key));
 
     const activeKeys = new Set(desired.map((d) => d.key));
-    const LERP_U = 0.42;
-    const LERP_POS = 0.5;
-
+    // Keep the bead on the schedule. Soft follow made the field (schedule LAT +
+    // fronts) crest ahead of the circle on the fibre.
     for (const f of desired) {
       const target = pointOnSegment(f.id, f.u, f.curveIndex);
       let st = impulseDisplay.get(f.key);
@@ -2633,31 +3341,53 @@ export function createConductionSystem(): ConductionSystem {
         const pos =
           target?.clone() ??
           (f.id === "sa"
-            ? new THREE.Vector3(...SA)
+            ? new THREE.Vector3(...saPt)
             : f.id === "av"
-              ? new THREE.Vector3(...AV)
+              ? new THREE.Vector3(...avPt)
               : new THREE.Vector3());
-        st = { pos, u: f.u, id: f.id, curveIndex: f.curveIndex, color: f.color };
+        st = { pos, u: f.u, uEnd: f.uEnd, id: f.id, curveIndex: f.curveIndex, color: f.color };
         impulseDisplay.set(f.key, st);
       } else {
-        st.u += (f.u - st.u) * LERP_U;
+        st.u = f.u;
+        st.uEnd = f.uEnd;
         st.color = f.color;
-        const smoothed = pointOnSegment(f.id, st.u, f.curveIndex);
-        if (smoothed) st.pos.lerp(smoothed, LERP_POS);
-        else if (target) st.pos.lerp(target, LERP_POS);
+        if (target) st.pos.copy(target);
       }
     }
 
+    // Beads that lost their window still coast to the tip instead of vanishing mid-fibre.
+    // His–Purkinje fibres are timed to hand off at the split, so they never coast.
     for (const key of [...impulseDisplay.keys()]) {
-      if (!activeKeys.has(key)) impulseDisplay.delete(key);
+      if (activeKeys.has(key)) continue;
+      const st = impulseDisplay.get(key)!;
+      // Coast toward this limb's own end — retrograde limbs finish at u = 0.
+      const toEnd = st.uEnd - st.u;
+      if (Math.abs(toEnd) > 0.02 && !hpsTree.has(hpsKey(st.id, st.curveIndex))) {
+        st.u += Math.sign(toEnd) * Math.min(0.12, Math.abs(toEnd));
+        const tip = pointOnSegment(st.id, st.u, st.curveIndex);
+        if (tip) st.pos.copy(tip);
+        desired.push({
+          key,
+          id: st.id,
+          curveIndex: st.curveIndex,
+          u: st.u,
+          uEnd: st.uEnd,
+          color: st.color,
+          priority: ballPriority(st.id, st.curveIndex, true),
+        });
+        activeKeys.add(key);
+      } else {
+        impulseDisplay.delete(key);
+      }
     }
+    desired.sort((a, b) => a.priority - b.priority || a.key.localeCompare(b.key));
 
     for (const p of pulsePool) p.visible = false;
 
     if (!desired.length) {
       if (activeSet.has("av")) {
         pulse.visible = true;
-        pulse.position.set(...AV);
+        pulse.position.set(...avPt);
         if (pulse.material instanceof THREE.MeshBasicMaterial) {
           pulse.material.color.setHex(SEGMENT_COLORS.av);
         }
@@ -2676,8 +3406,11 @@ export function createConductionSystem(): ConductionSystem {
       mesh.position.copy(st.pos);
       mesh.scale.setScalar(f.priority <= 3 ? 1.2 : 0.9);
       if (mesh.material instanceof THREE.MeshBasicMaterial) {
-        mesh.material.color.setHex(f.id === "flutter" ? 0xe8f0f4 : f.color);
-        mesh.material.opacity = activeSet.has(f.id) || activeSet.size === 0 ? 0.95 : 0.7;
+        // Brighter core than the fibre so the bead reads on a same-colour field crest.
+        mesh.material.color
+          .setHex(f.id === "flutter" ? 0xe8f0f4 : f.color)
+          .lerp(BEAD_CORE, 0.45);
+        mesh.material.opacity = 1;
       }
       i++;
     }
@@ -2755,7 +3488,7 @@ export function createConductionSystem(): ConductionSystem {
   root.position.sub(center);
 
   function getLandmarkWorld(id: "sa" | "av"): THREE.Vector3 {
-    const local = new THREE.Vector3(...(id === "av" ? AV : SA));
+    const local = new THREE.Vector3(...(id === "av" ? avPt : saPt));
     root.updateMatrixWorld(true);
     return root.localToWorld(local);
   }
@@ -2776,5 +3509,8 @@ export function createConductionSystem(): ConductionSystem {
     setBranchBlocks,
     updateBlockSitePulse,
     resetGlow,
+    layout,
+    getCurveLayout: () => curveLayout,
+    kentVentTip,
   };
 }

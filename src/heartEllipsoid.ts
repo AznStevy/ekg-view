@@ -126,9 +126,9 @@ export function ellipsoidNorm2(p: THREE.Vector3 | [number, number, number]): num
   const y = Array.isArray(p) ? p[1]! : p.y;
   const z = Array.isArray(p) ? p[2]! : p.z;
   const { center, radius } = FIELD_ELLIPSOID;
-  const nx = x / radius.x;
+  const nx = (x - center.x) / radius.x;
   const ny = (y - center.y) / radius.y;
-  const nz = z / radius.z;
+  const nz = (z - center.z) / radius.z;
   return nx * nx + ny * ny + nz * nz;
 }
 
@@ -416,9 +416,9 @@ export function buildSeptumWallGeometry(segments = 96, rings = 28, filletSegs = 
 export function ellipsoidNormal(p: THREE.Vector3, out = new THREE.Vector3()): THREE.Vector3 {
   const { center, radius } = FIELD_ELLIPSOID;
   out.set(
-    (2 * p.x) / (radius.x * radius.x),
+    (2 * (p.x - center.x)) / (radius.x * radius.x),
     (2 * (p.y - center.y)) / (radius.y * radius.y),
-    (2 * p.z) / (radius.z * radius.z),
+    (2 * (p.z - center.z)) / (radius.z * radius.z),
   );
   if (out.lengthSq() < 1e-12) out.set(0, 1, 0);
   else out.normalize();
@@ -463,15 +463,19 @@ export function projectOntoMyocardialShell(
   const x = Array.isArray(p) ? p[0]! : p.x;
   const y = Array.isArray(p) ? p[1]! : p.y;
   const z = Array.isArray(p) ? p[2]! : p.z;
-  const ex = x / radius.x;
+  const ex = (x - center.x) / radius.x;
   const ey = (y - center.y) / radius.y;
-  const ez = z / radius.z;
+  const ez = (z - center.z) / radius.z;
   const n2 = ex * ex + ey * ey + ez * ez;
   if (n2 < 1e-12) {
     return [center.x, center.y - Math.sqrt(targetNorm2) * radius.y * 0.55, center.z];
   }
   const s = Math.sqrt(targetNorm2 / n2);
-  return [ex * s * radius.x, center.y + ey * s * radius.y, ez * s * radius.z];
+  return [
+    center.x + ex * s * radius.x,
+    center.y + ey * s * radius.y,
+    center.z + ez * s * radius.z,
+  ];
 }
 
 /**
@@ -506,7 +510,42 @@ export const AV_JUNCTION = {
   center: new THREE.Vector3(0.02, 0.04, -0.05),
   hisGap: new THREE.Vector3(0.04, 0.02, -0.08),
   hisGapR: 0.11,
-} as const;
+};
+
+/** Recompute the hourglass septum so it stays on the remodeled His axis. */
+export function rebuildSeptumFromHis(
+  av: [number, number, number],
+  hisBranch: [number, number, number],
+): void {
+  _hisA.set(av[0], av[1], av[2]);
+  _hisB.set(hisBranch[0], hisBranch[1], hisBranch[2]);
+  _septumLong.subVectors(_hisB, _hisA);
+  if (_septumLong.lengthSq() < 1e-10) _septumLong.set(0, -1, 0);
+  else _septumLong.normalize();
+  _septumNormal.crossVectors(new THREE.Vector3(0, 0, 1), _septumLong);
+  if (_septumNormal.lengthSq() < 1e-10) {
+    _septumNormal.crossVectors(new THREE.Vector3(1, 0, 0), _septumLong);
+  }
+  _septumNormal.normalize();
+  if (_septumNormal.x < 0) _septumNormal.negate();
+  _septumShort.crossVectors(_septumNormal, _septumLong).normalize();
+  const along = FIELD_ELLIPSOID.center.clone().sub(_hisA).dot(_septumLong);
+  _septumCenter.copy(_hisA).addScaledVector(_septumLong, along);
+}
+
+/** Keep the fibrous AV plane / His gap on the remodeled compact node. */
+export function syncAvJunction(
+  av: [number, number, number],
+  hisPen: [number, number, number],
+): void {
+  AV_JUNCTION.planeY = av[1] + 0.02;
+  AV_JUNCTION.center.set(
+    (av[0] + hisPen[0]) * 0.5,
+    AV_JUNCTION.planeY,
+    (av[2] + hisPen[2]) * 0.5,
+  );
+  AV_JUNCTION.hisGap.set(hisPen[0], hisPen[1], hisPen[2]);
+}
 
 export function nearHisPenetration(
   p: THREE.Vector3 | [number, number, number],
@@ -549,8 +588,8 @@ export function shellArcDistance(
   const bx = Array.isArray(b) ? b[0]! : b.x;
   const by = Array.isArray(b) ? b[1]! : b.y;
   const bz = Array.isArray(b) ? b[2]! : b.z;
-  _shellU.set(ax / radius.x, (ay - center.y) / radius.y, az / radius.z);
-  _shellV.set(bx / radius.x, (by - center.y) / radius.y, bz / radius.z);
+  _shellU.set((ax - center.x) / radius.x, (ay - center.y) / radius.y, (az - center.z) / radius.z);
+  _shellV.set((bx - center.x) / radius.x, (by - center.y) / radius.y, (bz - center.z) / radius.z);
   if (_shellU.lengthSq() < 1e-12 || _shellV.lengthSq() < 1e-12) return 0;
   _shellU.normalize();
   _shellV.normalize();

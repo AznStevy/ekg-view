@@ -2,12 +2,9 @@ import "./style.css";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { createActivationVectors } from "./activationVectors";
-import {
-  createConductionSystem,
-  applyAnatomicOrientation,
-  SEGMENT_META,
-  type ConductionSystem,
-} from "./conductionAnatomy";
+import { createConductionSystem, SEGMENT_META, type ConductionSystem } from "./conductionAnatomy";
+import { anatomicActivationAxis, anatomicLabelAt, type AnatomyLabel } from "./anatomicHeart";
+import { createHeartBeat } from "./heartbeat";
 import { createEkgTrace } from "./ekgTrace";
 import { createLeadPositions } from "./leadPositions";
 import {
@@ -41,10 +38,16 @@ import {
 import {
   branchesFromStim,
   sampleStim,
+  stimCaptureFoci,
+  STIM_SNAP_OPTIONS,
   stimDetail,
+  stimKindLabel,
   stimLabel,
+  stimProxyFinding,
   stimSegmentForGuide,
+  stimTissue,
   type StimSite,
+  type StimSnap,
   type StimState,
 } from "./stimPace";
 import { createDeviceLeads, deviceModeForFinding, PACED_BASE_MODES, isPacingFailureFinding, type DeviceLeadMode } from "./deviceLeads";
@@ -71,7 +74,6 @@ import {
 } from "./branchBlock";
 import {
   ATRIAL_ECTOPY_SITES,
-  KENT_VENT_TIP,
   PAC_STRIP_CYCLE_SEC,
   PVC_PATTERNS,
   VENTRICULAR_ECTOPY_SITES,
@@ -80,7 +82,9 @@ import {
   defaultPvcPattern,
   ectopyBeatT0,
   ectopySiteById,
+  findingIsMonoVt,
   myocardialCaptureFoci,
+  vtBeatKindAt,
   type EctopySiteId,
   type PvcPatternId,
   type PvcSchedule,
@@ -466,6 +470,60 @@ function clearExpandHold(key: ExpandHoldKey) {
   expandHoldUntil[key] = 0;
 }
 
+/** A resolved pace site; `pos` and `normal` are in the conduction-root frame at rest. */
+type StimPick = {
+  site: StimSite;
+  pos: THREE.Vector3;
+  /** Wall sites lie flat on the surface; tract sites are beads on the centreline. */
+  normal: THREE.Vector3 | null;
+  /** Chamber mesh the site sits on, so the marker moves with that wall. */
+  part?: string;
+};
+
+type SegmentTreeNode = {
+  id: string;
+  label: string;
+  title?: string;
+  children: (SegmentId | SegmentTreeNode)[];
+};
+
+/** Pathways legend, grouped by anatomy. Every non-myocardial segment appears once. */
+const SEGMENT_TREE: SegmentTreeNode[] = [
+  { id: "atria", label: "Atria", children: ["sa", "internodal", "flutter"] },
+  { id: "avj", label: "AV junction", children: ["av", "avnrtSlow", "avnrtFast"] },
+  {
+    id: "hisPurkinje",
+    label: "His–Purkinje",
+    children: [
+      "his",
+      { id: "rightBundle", label: "Right bundle system", children: ["rbb", "purkinjeR"] },
+      { id: "leftBundle", label: "Left bundle system", children: ["lbb", "lbba", "lbbp", "purkinjeL"] },
+    ],
+  },
+  {
+    id: "accessoryPaths",
+    label: "Accessory pathways",
+    title: "Shown with AVRT findings",
+    children: ["accessory", "accessoryR"],
+  },
+];
+
+function segmentTreeLeaves(node: SegmentTreeNode): SegmentId[] {
+  return node.children.flatMap((c) => (typeof c === "string" ? [c] : segmentTreeLeaves(c)));
+}
+
+function findSegmentTreeNode(id: string, nodes: SegmentTreeNode[] = SEGMENT_TREE): SegmentTreeNode | null {
+  for (const n of nodes) {
+    if (n.id === id) return n;
+    const sub = findSegmentTreeNode(
+      id,
+      n.children.filter((c): c is SegmentTreeNode => typeof c !== "string"),
+    );
+    if (sub) return sub;
+  }
+  return null;
+}
+
 type AppState = {
   finding: FindingId;
   playing: boolean;
@@ -474,7 +532,6 @@ type AppState = {
   playbackSpeed: number;
   elapsed: number;
   heartVisible: boolean;
-  vectorsOn: boolean;
   fieldOn: boolean;
   leadsOn: boolean;
   /** Custom His–Purkinje lesions (empty = use finding defaults) */
@@ -500,6 +557,8 @@ type AppState = {
   stim: StimState;
   /** Myocardial ectopy / pace focus when finding uses field-first activation */
   ectopySite: EctopySiteId | null;
+  /** VT menu: one site, or several that alternate each beat. */
+  vtSites: EctopySiteId[];
   /** PVC teaching strip: coupling pattern + RNG seed for random */
   pvcPattern: PvcPatternId;
   pvcSeed: number;
@@ -511,16 +570,35 @@ function buildUI(root: HTMLElement): {
   ekgHost: HTMLElement;
   els: Record<string, HTMLElement>;
 } {
-  const segmentToggles = SEGMENT_META.filter((s) => s.id !== "myocardiumA" && s.id !== "myocardiumV")
-    .map(
-      (g) => `
-      <label class="vessel-toggle">
-        <input type="checkbox" data-segment="${g.id}" ${g.defaultOn ? "checked" : ""} />
-        <span class="swatch" style="background:${g.color}"></span>
-        <span>${g.label}</span>
-      </label>`,
-    )
-    .join("");
+  const segMeta = new Map(SEGMENT_META.map((s) => [s.id, s]));
+  const segLeaf = (id: SegmentId) => {
+    const g = segMeta.get(id)!;
+    return `
+      <li class="seg-leaf">
+        <label class="vessel-toggle">
+          <input type="checkbox" data-segment="${g.id}" ${g.defaultOn ? "checked" : ""} />
+          <span class="swatch" style="background:${g.color}"></span>
+          <span>${g.label}</span>
+        </label>
+      </li>`;
+  };
+  const segBranch = (node: SegmentTreeNode): string => `
+      <li class="seg-branch" data-seg-group="${node.id}">
+        <div class="seg-branch-row">
+          <button type="button" class="seg-twisty" data-seg-twisty="${node.id}" aria-expanded="true" aria-label="Collapse ${node.label}">
+            <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M4.2 2.2 L8 6 L4.2 9.8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" /></svg>
+          </button>
+          <label class="seg-branch-label"${node.title ? ` title="${node.title}"` : ""}>
+            <input type="checkbox" data-seg-group-toggle="${node.id}" />
+            <span>${node.label}</span>
+          </label>
+          <span class="seg-count" data-seg-count="${node.id}"></span>
+        </div>
+        <ul class="seg-children">
+          ${node.children.map((c) => (typeof c === "string" ? segLeaf(c) : segBranch(c))).join("")}
+        </ul>
+      </li>`;
+  const segmentToggles = SEGMENT_TREE.map(segBranch).join("");
 
   const bbbGroupButton = `<button type="button" id="btn-bbb" data-bbb-group title="Bundle branch / fascicular blocks">
       BBB<small>RBB · LBB · fascicles</small>
@@ -731,6 +809,13 @@ function buildUI(root: HTMLElement): {
                         <span class="chb-escape-short">${o.short}</span>
                         <span class="chb-escape-name">${o.name}</span>
                       </button>`,
+                    ).join("")}
+                  </div>
+                  <div class="finding-expand-head"><span>Ectopic site</span></div>
+                  <div class="ectopy-site-grid" id="vt-site-grid">
+                    ${VENTRICULAR_ECTOPY_SITES.map(
+                      (s) =>
+                        `<button type="button" class="ectopy-site-chip" data-vt-site="${s.id}" title="${s.label}">${s.short}</button>`,
                     ).join("")}
                   </div>
                   <div class="finding-expand-result" id="vt-result">Select monomorphic, LBBB, RBBB, poly, or TdP</div>
@@ -1038,7 +1123,7 @@ function buildUI(root: HTMLElement): {
       <section class="view-pane" id="view-ekg" aria-label="Live EKG tracing">
         <div class="ekg-header">
           <div class="ekg-header-left">
-            <h2>12-lead · scrub to explore</h2>
+            <h2>12-lead</h2>
             <div class="ekg-view-toggle" role="group" aria-label="EKG layout">
               <button type="button" class="ekg-view-btn" id="btn-ekg-grid" aria-pressed="true" title="Classic 3×4 grid with rhythm strip">
                 Grid
@@ -1063,9 +1148,6 @@ function buildUI(root: HTMLElement): {
           </div>
         </div>
         <div class="ekg-body" id="ekg-host"></div>
-        <div class="ekg-footer" id="ekg-footer">
-          Drag / swipe the EKG to scrub · playing auto-pauses while scrubbing.
-        </div>
       </section>
     </div>
 
@@ -1093,20 +1175,51 @@ function buildUI(root: HTMLElement): {
           </div>
 
           <div class="transport">
-            <h3>Playback</h3>
-            <div class="transport-row">
-              <button type="button" id="btn-play" class="active">Pause</button>
-              <button type="button" id="btn-reset">Reset</button>
+            <div class="btn-seg layer-seg" role="group" aria-label="Show on model">
               <button type="button" id="btn-heart">Heart</button>
-            </div>
-            <div class="transport-row">
-              <button type="button" id="btn-vectors">Vectors</button>
               <button type="button" id="btn-field">Field</button>
               <button type="button" id="btn-leads">Leads</button>
             </div>
-            <div class="transport-row">
-              <button type="button" id="btn-stim" title="Click to arm, then click anywhere on pathways or grey landmarks to pace. Click again to cancel.">Stimulate</button>
+            <div class="tool-row">
+              <div class="btn-seg" role="group" aria-label="Playback">
+                <button type="button" id="btn-play" class="active">Pause</button>
+                <button type="button" id="btn-reset">Reset</button>
+              </div>
+              <button type="button" class="tool-menu-btn" id="btn-stim" aria-expanded="false" aria-controls="stim-panel" title="Pace any point on the model">
+                <span class="tool-dot" aria-hidden="true"></span>Stimulate<span class="tool-caret" aria-hidden="true">▾</span>
+              </button>
+              <button type="button" class="tool-menu-btn" id="btn-cv-menu" aria-expanded="false" aria-controls="cv-panel" title="Cardioversion / defibrillation">
+                <span class="tool-dot" aria-hidden="true"></span>Shock<span class="tool-caret" aria-hidden="true">▾</span>
+              </button>
             </div>
+            <div class="tool-panel stim-panel" id="stim-panel" hidden>
+              <div class="tool-status" id="stim-status">Click a pathway, landmark, or chamber wall</div>
+              <div class="tool-actions">
+                <button type="button" id="btn-stim-pick" title="Next click on the model sets the pace site">Pick site</button>
+                <button type="button" id="btn-stim-stop" title="Stop pacing and remove the site">Stop</button>
+              </div>
+              <div class="tool-field-label">Placement</div>
+              <div class="btn-seg snap-seg" role="radiogroup" aria-label="Site placement" id="stim-snap-grid">
+                ${STIM_SNAP_OPTIONS.map(
+                  (o) =>
+                    `<button type="button" role="radio" data-stim-snap="${o.id}" title="${o.title}">${o.label}</button>`,
+                ).join("")}
+              </div>
+              <div class="tool-field-label">Pacing rate</div>
+              <label class="tool-check">
+                <input type="checkbox" id="stim-sync" checked />
+                <span>Sync with current rate</span>
+              </label>
+              <div class="slider-row stim-rate-row">
+                <label for="stim-rate-input">Pace</label>
+                <input id="stim-rate-slider" type="range" min="30" max="200" value="70" step="1" />
+                <div class="num-wrap">
+                  <input id="stim-rate-input" type="number" min="30" max="200" step="1" value="70" aria-label="Pacing rate" />
+                  <span class="unit">bpm</span>
+                </div>
+              </div>
+            </div>
+            <div class="tool-panel cv-panel" id="cv-panel" hidden>
             <div class="cv-row">
               <span class="cv-label" id="cv-label">Post-shock</span>
               <div class="cv-select" id="cv-select">
@@ -1137,9 +1250,9 @@ function buildUI(root: HTMLElement): {
                   ).join("")}
                 </div>
               </div>
-              <button type="button" id="btn-cv" title="Cardioversion / defibrillation → selected rhythm">Cardiovert / Defib</button>
+              <button type="button" id="btn-cv" title="Cardioversion / defibrillation → selected rhythm">Shock</button>
             </div>
-            <p class="stim-hint" id="stim-hint" hidden>Click pathways or grey landmarks to pace (one site at a time). Click Stimulate again when done.</p>
+            </div>
             <div class="ectopy-site" id="ectopy-site" hidden>
               <div class="ectopy-site-label" id="ectopy-site-label">Ectopy site</div>
               <div class="ectopy-site-grid" id="ectopy-site-grid">
@@ -1211,7 +1324,7 @@ function buildUI(root: HTMLElement): {
             <input
               id="finding-search"
               type="search"
-              placeholder="Findings or PhysioNet: mitdb, afdb, 100…"
+              placeholder="Search"
               autocomplete="off"
               spellcheck="false"
               aria-label="Search EKG findings and PhysioNet records"
@@ -1239,14 +1352,16 @@ function buildUI(root: HTMLElement): {
           </div>
 
           <div class="legend">
-            <h3>Pathways</h3>
-            <div class="vessel-actions">
-              <button type="button" id="btn-seg-all">All</button>
-              <button type="button" id="btn-seg-none">None</button>
+            <div class="legend-head">
+              <h3>Pathways</h3>
+              <div class="legend-actions">
+                <button type="button" id="btn-seg-all">All</button>
+                <button type="button" id="btn-seg-none">None</button>
+              </div>
             </div>
-            <div class="vessel-toggles" id="segment-toggles">
+            <ul class="seg-tree" id="segment-toggles">
               ${segmentToggles}
-            </div>
+            </ul>
           </div>
         </aside>
         <button type="button" class="panel-expand" id="btn-expand" title="Show panel" aria-label="Show panel">Panel</button>
@@ -1296,7 +1411,6 @@ function buildUI(root: HTMLElement): {
     "caliper-readout",
     "btn-ekg-grid",
     "btn-ekg-channels",
-    "ekg-footer",
     "panel-shell",
     "btn-collapse",
     "btn-expand",
@@ -1306,16 +1420,24 @@ function buildUI(root: HTMLElement): {
     "btn-reset",
     "btn-view-reset",
     "btn-heart",
-    "btn-vectors",
     "btn-field",
     "btn-leads",
     "btn-stim",
+    "btn-cv-menu",
+    "stim-panel",
+    "stim-status",
+    "btn-stim-pick",
+    "btn-stim-stop",
+    "stim-snap-grid",
+    "stim-sync",
+    "stim-rate-slider",
+    "stim-rate-input",
+    "cv-panel",
     "btn-cv",
     "cv-select",
     "cv-target-input",
     "cv-target-menu",
     "cv-target-empty",
-    "stim-hint",
     "ectopy-site",
     "ectopy-site-label",
     "ectopy-site-grid",
@@ -1364,6 +1486,7 @@ function buildUI(root: HTMLElement): {
     "vt-options",
     "vt-result",
     "vt-type-grid",
+    "vt-site-grid",
     "btn-vt-clear",
     "btn-paced",
     "paced-options",
@@ -1447,7 +1570,6 @@ function main() {
     playbackSpeed: 1,
     elapsed: 0,
     heartVisible: true,
-    vectorsOn: false,
     fieldOn: false,
     leadsOn: false,
     customBlocks: [],
@@ -1455,13 +1577,16 @@ function main() {
     cvRecovery: null,
     cvTarget: "nsr",
     upload: null,
-    stim: { armed: false, site: null },
+    stim: { armed: false, site: null, bpm: 70, sync: true, snap: "auto" },
     ectopySite: null,
+    vtSites: [],
     pvcPattern: defaultPvcPattern() as PvcPatternId,
     pvcSeed: 1,
     pacedBaseMode: "ddd",
   };
 
+  /** Strip segment under the playhead last frame (P, QRS, T, …). */
+  let stripMark = "TP";
   let pvcSchedule: PvcSchedule = buildPvcSchedule(state.pvcPattern, state.pvcSeed);
   let cachedPvcBranchKey = "";
   let cachedPvcBranches: ReturnType<typeof branchesForPvcSite> | undefined;
@@ -1513,7 +1638,7 @@ function main() {
   camera.up.set(0, 1, 0);
 
   const renderer = new THREE.WebGLRenderer({ antialias: true });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
   canvasHost.appendChild(renderer.domElement);
 
   const controls = new OrbitControls(camera, renderer.domElement);
@@ -1540,17 +1665,31 @@ function main() {
     camera.clearViewOffset();
     camera.updateProjectionMatrix();
 
-    anatomy.updateMatrixWorld(true);
-    // Center on the heart/conduction mass — not peripheral lead electrodes
-    const box = new THREE.Box3().setFromObject(conduction.root);
-    const sphere = box.getBoundingSphere(new THREE.Sphere());
+    anatomicConduction.root.parent?.updateMatrixWorld(true);
+    const box = new THREE.Box3();
+    const _bb = new THREE.Box3();
+    const expandVisible = (obj: THREE.Object3D) => {
+      if (!obj.visible) return;
+      if (obj instanceof THREE.Mesh && obj.geometry) {
+        if (!obj.geometry.boundingBox) obj.geometry.computeBoundingBox();
+        if (obj.geometry.boundingBox) {
+          _bb.copy(obj.geometry.boundingBox).applyMatrix4(obj.matrixWorld);
+          box.union(_bb);
+        }
+      }
+      for (const child of obj.children) expandVisible(child);
+    };
+    expandVisible(anatomicConduction.root);
+    const sphere = box.isEmpty()
+      ? new THREE.Box3().setFromObject(anatomicConduction.root).getBoundingSphere(new THREE.Sphere())
+      : box.getBoundingSphere(new THREE.Sphere());
     const focus = sphere.center.clone();
 
     const vFov = THREE.MathUtils.degToRad(camera.fov);
     const hFov = 2 * Math.atan(Math.tan(vFov / 2) * camera.aspect);
     const limFov = Math.min(vFov, hFov);
-    // Slightly tighter than full-sphere so the heart fills the pane without clipping
-    const dist = ((sphere.radius * 1.12) / Math.tan(limFov / 2) / 1.85) * 0.85;
+    const fit = (sphere.radius * 1.12) / Math.tan(limFov / 2) / 1.5;
+    const dist = fit / 0.75;
 
     // AP: camera on +Z looking at heart center
     camera.position.set(focus.x, focus.y, focus.z + dist);
@@ -1582,7 +1721,7 @@ function main() {
   scene.add(rim);
 
   const ground = new THREE.Mesh(
-    new THREE.CircleGeometry(2.4, 64),
+    new THREE.CircleGeometry(1.6, 64),
     new THREE.MeshStandardMaterial({
       color: 0x152028,
       roughness: 0.9,
@@ -1596,7 +1735,7 @@ function main() {
   scene.add(ground);
 
   const ring = new THREE.Mesh(
-    new THREE.RingGeometry(2.35, 2.42, 64),
+    new THREE.RingGeometry(1.56, 1.62, 64),
     new THREE.MeshBasicMaterial({
       color: 0x3db8c8,
       transparent: true,
@@ -1608,20 +1747,22 @@ function main() {
   ring.position.y = -1.54;
   scene.add(ring);
 
-  const conduction: ConductionSystem = createConductionSystem();
-  const anatomy = new THREE.Group();
-  anatomy.name = "anatomy";
-  // Match cath-view in-chest long-axis pose (apex left / inferior / slightly anterior)
-  applyAnatomicOrientation(anatomy);
-  anatomy.add(conduction.root);
-  // Re-center after rotation so the heart sits on the world origin / pane center
-  anatomy.updateMatrixWorld(true);
-  {
-    const box = new THREE.Box3().setFromObject(anatomy);
+  function centerObject(obj: THREE.Object3D) {
+    obj.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(obj);
     const c = box.getCenter(new THREE.Vector3());
-    anatomy.position.sub(c);
+    obj.position.sub(c);
   }
-  scene.add(anatomy);
+
+  const anatomicConduction: ConductionSystem = createConductionSystem("anatomic");
+
+  const anatomicGroup = new THREE.Group();
+  anatomicGroup.name = "anatomyAnatomic";
+  // BodyParts3D mesh is already in the patient frame — AP is +Z, no extra Euler
+  anatomicGroup.add(anatomicConduction.root);
+  centerObject(anatomicGroup);
+
+  scene.add(anatomicGroup);
 
   const stimMarker = new THREE.Mesh(
     new THREE.SphereGeometry(0.04, 16, 12),
@@ -1634,47 +1775,68 @@ function main() {
   );
   stimMarker.visible = false;
   stimMarker.name = "stimMarker";
-  scene.add(stimMarker);
 
   const deviceLeads = createDeviceLeads();
-  deviceLeads.root.position.copy(conduction.root.position);
-  anatomy.add(deviceLeads.root);
+  deviceLeads.root.position.copy(anatomicConduction.root.position);
+  anatomicGroup.add(deviceLeads.root);
 
-  const vectors = createActivationVectors(conduction.getPathwayProbes());
-  vectors.root.position.copy(conduction.root.position);
-  anatomy.add(vectors.root);
+  const anatomicVectors = createActivationVectors(
+    anatomicConduction.getPathwayProbes(),
+    "anatomic",
+    anatomicConduction.getCurveLayout(),
+  );
+  anatomicVectors.root.position.copy(anatomicConduction.root.position);
+  anatomicGroup.add(anatomicVectors.root);
+  anatomicVectors.bindFieldShell(anatomicConduction.heartShell);
 
+  const heartBeat = createHeartBeat({
+    anatomicRoot: anatomicConduction.root,
+    anatomicVectors: anatomicVectors.root,
+    deviceLeads: deviceLeads.root,
+    riders: [stimMarker],
+  });
+  // Added after the heartbeat binds its morph meshes, so the marker rides instead of deforming.
+  anatomicConduction.root.add(stimMarker);
+
+  const forEachConduction = (fn: (c: ConductionSystem) => void) => {
+    fn(anatomicConduction);
+  };
+  const activeConduction = () => anatomicConduction;
   // Surface ECG leads stay in the patient/chest frame — not rotated with the heart
-  const leads = createLeadPositions();
-  scene.add(leads.root);
+  const leadView = createLeadPositions();
+  scene.add(leadView.root);
 
-  // Place ground under the heart (ignore far electrode markers)
+  // Ground below both the heart and the whole Einthoven / hexaxial lead diagram
   {
-    anatomy.updateMatrixWorld(true);
-    const box = new THREE.Box3().setFromObject(conduction.root);
-    const minY = box.min.y;
+    anatomicGroup.updateMatrixWorld(true);
+    leadView.root.updateMatrixWorld(true);
+    const heartMin = new THREE.Box3().setFromObject(anatomicConduction.root).min.y;
+    const leadsMin = new THREE.Box3().setFromObject(leadView.root).min.y;
+    const minY = Math.min(heartMin, leadsMin);
     ground.position.y = minY - 0.12;
     ring.position.y = minY - 0.11;
   }
 
   function applySegmentVisibility() {
-    for (const g of SEGMENT_META) {
-      conduction.setSegmentVisibility(g.id, segmentVisibility[g.id]);
-    }
-    if (!isAvrtFinding(state.finding) || state.upload) {
-      segmentVisibility.accessory = false;
-      segmentVisibility.accessoryR = false;
-      conduction.setAccessoryVisible(false, "both");
-    }
-    const isFlutter = FLUTTER_FINDING_IDS.has(state.finding);
-    if (!isFlutter && !segmentVisibility.flutter) {
-      conduction.setSegmentVisibility("flutter", false);
-    }
-    if (!isAvnrtFinding(state.finding)) {
-      if (!segmentVisibility.avnrtSlow) conduction.setSegmentVisibility("avnrtSlow", false);
-      if (!segmentVisibility.avnrtFast) conduction.setSegmentVisibility("avnrtFast", false);
-    }
-    conduction.setAvNodeEmphasis(isAvnrtFinding(state.finding) && !state.upload);
+    forEachConduction((conduction) => {
+      for (const g of SEGMENT_META) {
+        conduction.setSegmentVisibility(g.id, segmentVisibility[g.id]);
+      }
+      if (!isAvrtFinding(state.finding) || state.upload) {
+        segmentVisibility.accessory = false;
+        segmentVisibility.accessoryR = false;
+        conduction.setAccessoryVisible(false, "both");
+      }
+      const isFlutter = FLUTTER_FINDING_IDS.has(state.finding);
+      if (!isFlutter && !segmentVisibility.flutter) {
+        conduction.setSegmentVisibility("flutter", false);
+      }
+      if (!isAvnrtFinding(state.finding)) {
+        if (!segmentVisibility.avnrtSlow) conduction.setSegmentVisibility("avnrtSlow", false);
+        if (!segmentVisibility.avnrtFast) conduction.setSegmentVisibility("avnrtFast", false);
+      }
+      conduction.setAvNodeEmphasis(isAvnrtFinding(state.finding) && !state.upload);
+    });
   }
   applySegmentVisibility();
 
@@ -1697,12 +1859,7 @@ function main() {
       return;
     }
     if (state.stim.site) {
-      ekg.setCycleSec(
-        cycleSecForRate(
-          { ...getFinding("nsr"), cycleSec: 0.9, ventRateBpm: 60 },
-          state.ventRateBpm,
-        ),
-      );
+      ekg.setCycleSec(stimCycleSec());
       return;
     }
     // Multi-beat PVC / PAC strips use absolute schedule seconds
@@ -1727,8 +1884,41 @@ function main() {
     state.ventRateBpm = Math.max(30, Math.min(300, Math.round(bpm)));
     (els["rate-slider"] as HTMLInputElement).value = String(state.ventRateBpm);
     (els["rate-input"] as HTMLInputElement).value = String(state.ventRateBpm);
-    els["meta-rate"].textContent = `${state.ventRateBpm} bpm`;
+    syncStimRateUI();
     applyRateToEkg();
+  }
+
+  const STIM_BPM_MIN = 30;
+  const STIM_BPM_MAX = 200;
+
+  function stimBpm(): number {
+    const bpm = state.stim.sync ? state.ventRateBpm : state.stim.bpm;
+    return Math.max(STIM_BPM_MIN, Math.min(STIM_BPM_MAX, Math.round(bpm)));
+  }
+
+  function stimCycleSec(): number {
+    return 60 / stimBpm();
+  }
+
+  function syncStimRateUI() {
+    const bpm = stimBpm();
+    const slider = els["stim-rate-slider"] as HTMLInputElement;
+    const input = els["stim-rate-input"] as HTMLInputElement;
+    slider.value = String(bpm);
+    if (document.activeElement !== input) input.value = String(bpm);
+    (els["stim-sync"] as HTMLInputElement).checked = state.stim.sync;
+    slider.disabled = state.stim.sync;
+    input.disabled = state.stim.sync;
+    els["stim-panel"].classList.toggle("is-synced", state.stim.sync);
+    const paced = !!state.stim.site && !state.upload;
+    els["meta-rate"].textContent = `${paced ? bpm : state.ventRateBpm} bpm`;
+  }
+
+  function setStimRate(bpm: number, opts: { sync?: boolean } = {}) {
+    if (opts.sync != null) state.stim.sync = opts.sync;
+    if (Number.isFinite(bpm)) state.stim.bpm = Math.max(STIM_BPM_MIN, Math.min(STIM_BPM_MAX, Math.round(bpm)));
+    syncStimRateUI();
+    if (state.stim.site && !state.upload) applyRateToEkg();
   }
 
   function activeBundleBlocks(): BundleBlockId[] {
@@ -1886,9 +2076,27 @@ function main() {
     els["vt-type-grid"].querySelectorAll<HTMLButtonElement>("button[data-vt-finding]").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.vtFinding === state.finding);
     });
+    const sites = state.vtSites.length
+      ? state.vtSites
+      : state.ectopySite
+        ? [state.ectopySite]
+        : [];
+    els["vt-site-grid"]
+      .querySelectorAll<HTMLButtonElement>("button[data-vt-site]")
+      .forEach((btn) => {
+        btn.classList.toggle("active", sites.includes(btn.dataset.vtSite as EctopySiteId));
+      });
     if (vtActive) {
       const f = getFinding(state.finding);
-      els["vt-result"].textContent = `${f.short} · ${f.detail}`;
+      const siteLabel =
+        sites.length > 1
+          ? `alternating ${sites.map((id) => ectopySiteById(id).short).join(" · ")}`
+          : sites[0]
+            ? ectopySiteById(sites[0]).short
+            : "";
+      els["vt-result"].textContent = siteLabel
+        ? `${f.short} · ${siteLabel} · ${f.detail}`
+        : `${f.short} · ${f.detail}`;
     } else {
       els["vt-result"].textContent = "Select monomorphic, LBBB, RBBB, poly, or TdP";
     }
@@ -1987,25 +2195,8 @@ function main() {
   }
 
   function syncEctopySiteUI() {
-    // PVC / PAC sites live in finding expand panels; this strip is for VT only.
-    const uses =
-      (state.finding === "vt" ||
-        state.finding === "vtMonoLbbb" ||
-        state.finding === "vtMonoRbbb") &&
-      !state.upload &&
-      !state.stim.site;
-    els["ectopy-site"].hidden = !uses;
-    if (!uses) return;
-    els["ectopy-site-label"].textContent = "Ectopy site";
-    const sites = VENTRICULAR_ECTOPY_SITES;
-    const active = state.ectopySite ?? defaultEctopySite(state.finding);
-    const grid = els["ectopy-site-grid"];
-    grid.innerHTML = sites
-      .map(
-        (s) =>
-          `<button type="button" class="ectopy-site-chip${s.id === active ? " active" : ""}" data-ectopy-site="${s.id}" title="${s.label}">${s.short}</button>`,
-      )
-      .join("");
+    // VT sites live in the Which VT menu.
+    els["ectopy-site"].hidden = true;
   }
 
   function applyPacConfig(opts?: { resetElapsed?: boolean }) {
@@ -2112,12 +2303,12 @@ function main() {
     ekg.setUpload(state.upload);
     if (stimSite && !state.upload) {
       ekg.setCustomSample((t) => sampleStim(stimSite, t));
-      ekg.setCycleSec(cycleSecForRate({ ...f, cycleSec: 0.9, ventRateBpm: 60 }, state.ventRateBpm));
+      ekg.setCycleSec(stimCycleSec());
     } else if (state.cvRecovery) {
       ekg.setCycleSec(
         state.cvRecovery.settled ? state.cvRecovery.targetCycleSec : state.cvRecovery.durationSec,
       );
-      bindCardioversionSample(state.cvRecovery.settled);
+      bindCardioversionSample(true);
     } else if (usingCustomBlocks) {
       ekg.setCustomSample((t) => sampleFromBundleBlocks(blocks, t));
       ekg.setCycleSec(
@@ -2131,8 +2322,7 @@ function main() {
       ekg.setCustomSample(null);
     }
 
-    els["btn-stim"].classList.toggle("active", state.stim.armed || !!stimSite);
-    els["stim-hint"].hidden = !state.stim.armed;
+    syncStimPanel();
     canvasHost.classList.toggle("stim-armed", state.stim.armed);
     stimMarker.visible = !!stimSite && !state.upload;
 
@@ -2148,8 +2338,10 @@ function main() {
         'input[data-segment="accessoryR"]',
       );
       if (rightInput) rightInput.checked = side === "right";
-      conduction.setAccessoryVisible(side === "left", "left");
-      conduction.setAccessoryVisible(side === "right", "right");
+      forEachConduction((conduction) => {
+        conduction.setAccessoryVisible(side === "left", "left");
+        conduction.setAccessoryVisible(side === "right", "right");
+      });
     } else {
       // Kent tubes + tip beads only for AVRT findings
       segmentVisibility.accessory = false;
@@ -2162,7 +2354,7 @@ function main() {
         'input[data-segment="accessoryR"]',
       );
       if (rightInput) rightInput.checked = false;
-      conduction.setAccessoryVisible(false, "both");
+      forEachConduction((c) => c.setAccessoryVisible(false, "both"));
     }
     if (FLUTTER_FINDING_IDS.has(state.finding) && !state.upload) {
       segmentVisibility.flutter = true;
@@ -2182,17 +2374,20 @@ function main() {
       }
     }
     applySegmentVisibility();
+    syncSegCheckboxes();
     if (!(stimSite && !state.upload) && !state.cvRecovery) applyRateToEkg();
 
     const cvBusy = !!(state.cvRecovery && !state.cvRecovery.settled);
-    conduction.setBlockSite(
-      stimSite || state.upload || usingCustomBlocks || cvBusy
-        ? "none"
-        : blockSiteForFinding(state.finding),
-    );
-    conduction.setBranchBlocks(
-      stimSite || state.upload ? [] : lesionSegmentsForBlocks(blocks),
-    );
+    forEachConduction((conduction) => {
+      conduction.setBlockSite(
+        stimSite || state.upload || usingCustomBlocks || cvBusy
+          ? "none"
+          : blockSiteForFinding(state.finding),
+      );
+      conduction.setBranchBlocks(
+        stimSite || state.upload ? [] : lesionSegmentsForBlocks(blocks),
+      );
+    });
     deviceLeads.setMode(
       stimSite || state.upload || usingCustomBlocks || cvBusy
         ? "none"
@@ -2233,8 +2428,10 @@ function main() {
       opt.classList.toggle("active", on);
       opt.setAttribute("aria-selected", on ? "true" : "false");
     });
-    btn.textContent = cvLive ? "Cancel CV / Defib" : "Cardiovert / Defib";
+    btn.textContent = cvLive ? "Cancel" : "Shock";
     btn.classList.toggle("active", cvLive);
+    els["btn-cv-menu"].classList.toggle("is-live", cvLive);
+    if (cvLive) setToolPanel("cv", true);
     btn.title = cvLive
       ? "Cancel shock recovery and restore prior rhythm"
       : `Cardioversion / defibrillation → ${short}`;
@@ -2292,26 +2489,89 @@ function main() {
     syncViewLabel();
   }
 
-  /** One Stimulate button: arm to pick/relocate sites, or cancel when already armed. */
-  function toggleStim() {
-    if (state.stim.armed) {
-      clearStim();
-      return;
+  type ToolPanelId = "stim" | "cv";
+  let openToolPanel: ToolPanelId | null = null;
+
+  function setToolPanel(id: ToolPanelId, open: boolean) {
+    if (open) openToolPanel = id;
+    else if (openToolPanel === id) openToolPanel = null;
+    const panels: Record<ToolPanelId, [string, string]> = {
+      stim: ["btn-stim", "stim-panel"],
+      cv: ["btn-cv-menu", "cv-panel"],
+    };
+    for (const [key, [btnId, panelId]] of Object.entries(panels) as [ToolPanelId, [string, string]][]) {
+      const on = openToolPanel === key;
+      els[panelId].hidden = !on;
+      els[btnId].classList.toggle("is-open", on);
+      els[btnId].setAttribute("aria-expanded", on ? "true" : "false");
     }
-    setStimArmed(true);
+    if (openToolPanel !== "cv") setCvMenuOpen(false);
   }
 
-  function applyStimSite(site: StimSite, worldPos: THREE.Vector3) {
-    state.stim.site = site;
-    // Stay armed so further clicks relocate the single stim site until Stimulate is toggled off.
+  /** Stimulate opens its panel; opening with no site yet starts picking one. */
+  function toggleStimPanel() {
+    const open = openToolPanel !== "stim";
+    setToolPanel("stim", open);
+    if (open && !state.stim.site && !state.stim.armed) setStimArmed(true);
+    else if (!open && state.stim.armed && !state.stim.site) setStimArmed(false);
+    else syncStimPanel();
+  }
+
+  function syncStimPanel() {
+    const site = state.stim.site && !state.upload ? state.stim.site : null;
+    els["btn-stim"].classList.toggle("is-live", !!site);
+    els["btn-stim"].classList.toggle("active", state.stim.armed || !!site);
+    const pick = els["btn-stim-pick"];
+    pick.classList.toggle("active", state.stim.armed);
+    pick.textContent = state.stim.armed ? "Picking…" : site ? "Move site" : "Pick site";
+    pick.title = state.stim.armed
+      ? "Clicks on the model place the site — click to stop picking"
+      : "Next click on the model sets the pace site";
+    (els["btn-stim-stop"] as HTMLButtonElement).disabled = !site && !state.stim.armed;
+    els["stim-status"].innerHTML = site
+      ? `<strong>${site.name}</strong><span>${stimKindLabel(site)} · ${stimBpm()} bpm</span>`
+      : state.stim.armed
+        ? `<span>${
+            state.stim.snap === "conduction"
+              ? "Click near a pathway — the site snaps to the nearest one"
+              : "Click a pathway, landmark, or chamber wall"
+          }</span>`
+        : "<span>No pace site</span>";
+    els["stim-snap-grid"].querySelectorAll<HTMLButtonElement>("[data-stim-snap]").forEach((b) => {
+      const on = b.dataset.stimSnap === state.stim.snap;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-checked", on ? "true" : "false");
+    });
+    syncStimRateUI();
+  }
+
+  /** Sits a marker flat on a wall (oriented by the surface normal) or as a bead on a tract. */
+  function placeStimMarker(pos: THREE.Vector3, normal: THREE.Vector3 | null, part: string | undefined) {
+    stimMarker.position.copy(pos);
+    stimMarker.userData.beatPart = part;
+    delete stimMarker.userData.beatRest;
+    delete stimMarker.userData.beatPlaced;
+    if (normal) {
+      stimMarker.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), normal);
+      stimMarker.scale.set(1, 1, 0.3);
+    } else {
+      stimMarker.quaternion.identity();
+      stimMarker.scale.setScalar(0.7);
+    }
+    stimMarker.visible = true;
+  }
+
+  function applyStimSite(picked: StimPick) {
+    const pos: [number, number, number] = [picked.pos.x, picked.pos.y, picked.pos.z];
+    const site = picked.site;
+    state.stim.site = { ...site, pos, axis: anatomicActivationAxis(pos, stimTissue(site)) };
+    // Stay armed so further clicks relocate the single site until picking is turned off.
     state.stim.armed = true;
     state.elapsed = 0;
     state.upload = null;
     ekg.setUpload(null);
     els["upload-preview"].hidden = true;
-    stimMarker.position.copy(worldPos);
-    stimMarker.visible = true;
-    syncRateUI(60);
+    placeStimMarker(picked.pos, picked.normal, picked.part);
     syncFindingUI();
     syncViewLabel();
     setPlaying(true);
@@ -2336,6 +2596,9 @@ function main() {
     state.customBlockMode = false;
     state.customBlocks = blocksForFinding(id);
     state.ectopySite = defaultEctopySite(id);
+    if (VT_FINDING_IDS.has(id)) {
+      state.vtSites = state.ectopySite ? [state.ectopySite] : [];
+    }
     stimMarker.visible = false;
     ekg.setUpload(null);
     ekg.setCustomSample(null);
@@ -2357,7 +2620,6 @@ function main() {
     const label = document.querySelector(".pane-label");
     if (!label) return;
     const bits = ["Conduction"];
-    if (state.vectorsOn) bits.push("vectors");
     if (state.fieldOn) bits.push("field");
     if (state.leadsOn) bits.push("leads");
     if (state.stim.site) bits.push("stim");
@@ -2365,23 +2627,16 @@ function main() {
     label.textContent = bits.length > 1 ? bits.join(" · ") : "Conduction";
   }
 
-  function setVectors(on: boolean) {
-    state.vectorsOn = on;
-    vectors.setMeanVisible(on);
-    els["btn-vectors"].classList.toggle("active", on);
-    syncViewLabel();
-  }
-
   function setField(on: boolean) {
     state.fieldOn = on;
-    vectors.setFieldVisible(on);
+    anatomicVectors.setFieldVisible(on);
     els["btn-field"].classList.toggle("active", on);
     syncViewLabel();
   }
 
   function setLeads(on: boolean) {
     state.leadsOn = on;
-    leads.setVisible(on);
+    leadView.setVisible(on);
     els["btn-leads"].classList.toggle("active", on);
     syncViewLabel();
   }
@@ -2404,7 +2659,6 @@ function main() {
     syncPacUI();
   };
   setPlaying(true);
-  setVectors(false);
   setField(false);
   setLeads(false);
 
@@ -2412,11 +2666,6 @@ function main() {
     if (state.playing) setPlaying(false);
     state.elapsed = Math.max(0, state.elapsed + deltaSec);
   });
-
-  const FOOTER_SCRUB =
-    "← → scrub (pauses) · ↑ ↓ rate · drag/swipe also scrubs.";
-  const FOOTER_CALIPERS =
-    "Click two points or drag to set calipers · ← → / wheel still scrub · March out repeats the interval.";
 
   function syncEkgDisplayModeUI() {
     const mode = ekg.getDisplayMode();
@@ -2436,7 +2685,6 @@ function main() {
     btn.setAttribute("aria-pressed", on ? "true" : "false");
     marchBtn.hidden = !on;
     marchBtn.setAttribute("aria-pressed", march ? "true" : "false");
-    els["ekg-footer"].textContent = on ? FOOTER_CALIPERS : FOOTER_SCRUB;
     if (!on) {
       readout.hidden = true;
       readout.textContent = "—";
@@ -3039,7 +3287,37 @@ function main() {
     searchTimer = window.setTimeout(() => filterFindings(), 180);
   });
 
-  els["btn-stim"].addEventListener("click", () => toggleStim());
+  els["btn-stim"].addEventListener("click", () => toggleStimPanel());
+  els["btn-cv-menu"].addEventListener("click", () => setToolPanel("cv", openToolPanel !== "cv"));
+  els["btn-stim-pick"].addEventListener("click", () => setStimArmed(!state.stim.armed));
+  els["btn-stim-stop"].addEventListener("click", () => clearStim());
+  els["stim-snap-grid"].addEventListener("click", (e) => {
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-stim-snap]");
+    if (!btn) return;
+    state.stim.snap = btn.dataset.stimSnap as StimSnap;
+    syncStimPanel();
+  });
+  els["stim-sync"].addEventListener("change", () => {
+    const sync = (els["stim-sync"] as HTMLInputElement).checked;
+    // Unsyncing starts from the rate that was just playing.
+    setStimRate(sync ? state.stim.bpm : state.ventRateBpm, { sync });
+    syncStimPanel();
+  });
+  els["stim-rate-slider"].addEventListener("input", () => {
+    setStimRate(Number((els["stim-rate-slider"] as HTMLInputElement).value));
+    syncStimPanel();
+  });
+  els["stim-rate-input"].addEventListener("input", () => {
+    const raw = (els["stim-rate-input"] as HTMLInputElement).value;
+    if (raw === "" || raw === "-") return;
+    const n = Number(raw);
+    if (n >= STIM_BPM_MIN && n <= STIM_BPM_MAX) setStimRate(n);
+  });
+  els["stim-rate-input"].addEventListener("change", () => {
+    setStimRate(Number((els["stim-rate-input"] as HTMLInputElement).value) || state.stim.bpm);
+    (els["stim-rate-input"] as HTMLInputElement).value = String(stimBpm());
+    syncStimPanel();
+  });
 
   function flashCardioversion() {
     const flash = document.createElement("div");
@@ -3058,19 +3336,31 @@ function main() {
       cancelCardioversion();
       return;
     }
+    // Unsynchronized shock in the vulnerable period (on the T wave) induces torsades.
+    const rOnT =
+      stripMark === "T" &&
+      !state.upload &&
+      !["vfCoarse", "vfFine", "torsades", "asystole"].includes(state.finding);
 
     flashCardioversion();
-    clearStim();
-    state.upload = null;
-    ekg.setUpload(null);
+    // The strip as drawn is the pre-shock rhythm; keep it unless it was a stim or upload trace.
+    const fromCycleSec =
+      state.stim.site || state.upload
+        ? cycleSecForRate(getFinding(state.finding), state.ventRateBpm)
+        : ekg.getCycleSec();
+    if (state.stim.site || state.stim.armed) clearStim();
+    if (state.upload) {
+      state.upload = null;
+      ekg.setUpload(null);
+    }
     els["upload-preview"].hidden = true;
     state.customBlockMode = false;
     state.customBlocks = [];
 
     const from = state.finding;
-    const to = state.cvTarget;
-    const durationSec = cardioversionDurationSec(from);
-    const fromCycleSec = cycleSecForRate(getFinding(from), state.ventRateBpm);
+    // Nothing to defibrillate in asystole: the shock leaves it flat.
+    const to: FindingId = from === "asystole" ? "asystole" : rOnT ? "torsades" : state.cvTarget;
+    const durationSec = rOnT ? 1.4 : cardioversionDurationSec(from);
     const targetCycleSec = cycleSecForRate(getFinding(to), getFinding(to).ventRateBpm);
     const shockAtSec = state.elapsed;
 
@@ -3085,7 +3375,7 @@ function main() {
       settled: false,
     };
     state.finding = to;
-    ekg.setFinding(to);
+    ekg.setFinding(to, { preserveTrace: true });
     ekg.setCycleSec(durationSec);
     syncRateUI(getFinding(to).ventRateBpm);
     if (state.cvRecovery) {
@@ -3159,8 +3449,18 @@ function main() {
     const cv = state.cvRecovery;
     if (!cv?.settled) return;
     if (state.elapsed < cv.shockAtSec + ekg.getWindowSec()) return;
+    const phase = cardioversionWallTCycle(
+      state.elapsed,
+      cv.shockAtSec,
+      cv.durationSec,
+      cv.targetCycleSec,
+      cv.fromCycleSec,
+    );
     state.cvRecovery = null;
     ekg.setCustomSample(null, { preserveTrace: true });
+    // Continue the target from the beat the recovery sampler was on.
+    const cycle = ekg.getCycleSec();
+    ekg.setPhaseOffsetSec((((phase * cycle - state.elapsed) % cycle) + cycle) % cycle);
     document.body.classList.remove("cv-active");
   }
 
@@ -3243,11 +3543,17 @@ function main() {
     state.elapsed = 0;
   });
   els["btn-view-reset"].addEventListener("click", () => resetCameraView());
+  function syncHeartUI() {
+    anatomicConduction.heartShell.visible = state.heartVisible;
+    els["btn-heart"].classList.toggle("active", state.heartVisible);
+    if (framingLocked) frameDefaultView();
+  }
+
   els["btn-heart"].addEventListener("click", () => {
     state.heartVisible = !state.heartVisible;
-    conduction.heartShell.visible = state.heartVisible;
+    syncHeartUI();
   });
-  els["btn-vectors"].addEventListener("click", () => setVectors(!state.vectorsOn));
+  syncHeartUI();
   els["btn-field"].addEventListener("click", () => setField(!state.fieldOn));
 
   els["ectopy-site-grid"].addEventListener("click", (e) => {
@@ -3256,6 +3562,39 @@ function main() {
     const id = (chip as HTMLElement).dataset.ectopySite as EctopySiteId;
     state.ectopySite = id;
     syncEctopySiteUI();
+  });
+  els["vt-site-grid"].addEventListener("click", (e) => {
+    const chip = (e.target as HTMLElement).closest("button[data-vt-site]");
+    if (!chip) return;
+    const id = (chip as HTMLElement).dataset.vtSite as EctopySiteId;
+    const selected = new Set(state.vtSites);
+    if (selected.has(id)) selected.delete(id);
+    else selected.add(id);
+    state.vtSites = [...selected];
+    if (!VT_FINDING_IDS.has(state.finding)) setFinding("vt");
+    if (state.vtSites.length === 0) {
+      const fallback = defaultEctopySite(state.finding);
+      state.vtSites = fallback ? [fallback] : [];
+    }
+    // One site: match LBBB morphology to an RV origin and RBBB to an LV origin.
+    // Several sites: keep the chosen VT and alternate the focus each beat.
+    if (
+      state.vtSites.length === 1 &&
+      (state.finding === "vt" || state.finding === "vtMonoLbbb" || state.finding === "vtMonoRbbb")
+    ) {
+      const chamber = ectopySiteById(state.vtSites[0]!).chamber;
+      const want: FindingId = chamber === "rightVent" ? "vtMonoLbbb" : "vtMonoRbbb";
+      state.ectopySite = state.vtSites[0]!;
+      if (state.finding !== want) {
+        const kept = state.vtSites;
+        setFinding(want);
+        state.vtSites = kept;
+        state.ectopySite = kept[0]!;
+      }
+    } else {
+      state.ectopySite = state.vtSites[0] ?? state.ectopySite;
+    }
+    syncVtOptions();
   });
   els["btn-leads"].addEventListener("click", () => setLeads(!state.leadsOn));
 
@@ -3392,26 +3731,64 @@ function main() {
   els["btn-collapse"].addEventListener("click", () => setPanelCollapsed(true));
   els["btn-expand"].addEventListener("click", () => setPanelCollapsed(false));
 
+  /** Kent pathways only while an AVRT finding is selected. */
+  function segmentLocked(id: SegmentId): boolean {
+    return (id === "accessory" || id === "accessoryR") && !isAvrtFinding(state.finding);
+  }
+
   function syncSegCheckboxes() {
-    els["segment-toggles"].querySelectorAll<HTMLInputElement>("input[data-segment]").forEach((input) => {
+    const tree = els["segment-toggles"];
+    tree.querySelectorAll<HTMLInputElement>("input[data-segment]").forEach((input) => {
       const id = input.dataset.segment as SegmentId;
       input.checked = segmentVisibility[id];
+      const locked = segmentLocked(id);
+      input.disabled = locked;
+      input.closest(".vessel-toggle")?.classList.toggle("is-locked", locked);
     });
+    tree.querySelectorAll<HTMLInputElement>("input[data-seg-group-toggle]").forEach((input) => {
+      const node = findSegmentTreeNode(input.dataset.segGroupToggle!);
+      if (!node) return;
+      const leaves = segmentTreeLeaves(node).filter((id) => !segmentLocked(id));
+      const on = leaves.filter((id) => segmentVisibility[id]).length;
+      input.disabled = leaves.length === 0;
+      input.checked = leaves.length > 0 && on === leaves.length;
+      input.indeterminate = on > 0 && on < leaves.length;
+      const count = tree.querySelector<HTMLElement>(`[data-seg-count="${node.id}"]`);
+      if (count) count.textContent = leaves.length ? `${on}/${leaves.length}` : "AVRT only";
+      input.closest(".seg-branch")?.classList.toggle("is-empty", on === 0);
+    });
+  }
+
+  function setSegmentsVisible(ids: SegmentId[], on: boolean) {
+    for (const id of ids) {
+      const vis = on && !segmentLocked(id);
+      segmentVisibility[id] = vis;
+      forEachConduction((c) => c.setSegmentVisibility(id, vis));
+    }
+    syncSegCheckboxes();
   }
 
   els["segment-toggles"].addEventListener("change", (e) => {
     const input = e.target as HTMLInputElement;
-    if (!input.dataset.segment) return;
-    const id = input.dataset.segment as SegmentId;
-    // Kent pathways only while an AVRT finding is selected
-    if ((id === "accessory" || id === "accessoryR") && !isAvrtFinding(state.finding)) {
-      input.checked = false;
-      segmentVisibility[id] = false;
-      conduction.setSegmentVisibility(id, false);
+    const groupId = input.dataset.segGroupToggle;
+    if (groupId) {
+      const node = findSegmentTreeNode(groupId);
+      if (node) setSegmentsVisible(segmentTreeLeaves(node), input.checked);
       return;
     }
-    segmentVisibility[id] = input.checked;
-    conduction.setSegmentVisibility(id, input.checked);
+    if (!input.dataset.segment) return;
+    setSegmentsVisible([input.dataset.segment as SegmentId], input.checked);
+  });
+
+  els["segment-toggles"].addEventListener("click", (e) => {
+    const twisty = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-seg-twisty]");
+    if (!twisty) return;
+    const branch = twisty.closest(".seg-branch");
+    if (!branch) return;
+    const collapsed = branch.classList.toggle("collapsed");
+    twisty.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    const label = branch.querySelector(".seg-branch-label span")?.textContent ?? "group";
+    twisty.setAttribute("aria-label", `${collapsed ? "Expand" : "Collapse"} ${label}`);
   });
 
   els["btn-seg-all"].addEventListener("click", () => {
@@ -3704,10 +4081,12 @@ function main() {
     clearHoverHighlight();
     tooltip.hidden = true;
     hoverMesh = null;
+    hoverLandmark = null;
   }
 
   function showHover(mesh: THREE.Mesh) {
     clearHoverHighlight();
+    hoverLandmark = null;
     hoverMesh = mesh;
     mesh.userData.hovered = true;
     if (mesh.userData.isAnatomyGuide) {
@@ -3740,6 +4119,43 @@ function main() {
     positionTooltip();
   }
 
+  /** Anatomic heart: name of the landmark under the cursor (chamber, valve, vessel…). */
+  let hoverLandmark: string | null = null;
+
+  function showLandmarkHover(mesh: THREE.Mesh, label: AnatomyLabel) {
+    clearHoverHighlight();
+    hoverMesh = mesh;
+    hoverLandmark = label.name;
+    tipGroup.textContent = "Anatomy";
+    tipGroup.style.color = "#8a9aa8";
+    tipName.textContent = label.name;
+    tipDetail.textContent = label.detail;
+    tooltip.hidden = false;
+    positionTooltip();
+  }
+
+  /**
+   * Landmark on the anatomic heart along the ray `pickSegment` just cast. Only asked
+   * when no conduction structure is under the cursor, so pathways keep priority.
+   */
+  function pickLandmark(): { mesh: THREE.Mesh; label: AnatomyLabel } | null {
+    const targets: THREE.Object3D[] = [];
+    activeConduction().root.traverse((obj) => {
+      if (!(obj instanceof THREE.Mesh) || !obj.userData.isAnatomyPart) return;
+      for (let o: THREE.Object3D | null = obj; o; o = o.parent) {
+        if (!o.visible) return;
+      }
+      targets.push(obj);
+    });
+    if (!targets.length) return null;
+    const hit = raycaster.intersectObjects(targets, false)[0];
+    if (!hit) return null;
+    const mesh = hit.object as THREE.Mesh;
+    const local = mesh.worldToLocal(hit.point.clone());
+    const label = anatomicLabelAt(String(mesh.userData.partId ?? ""), [local.x, local.y, local.z]);
+    return label ? { mesh, label } : null;
+  }
+
   function positionTooltip() {
     const pad = 12;
     const tw = tooltip.offsetWidth || 160;
@@ -3758,7 +4174,7 @@ function main() {
     pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
     raycaster.setFromCamera(pointer, camera);
     const targets: THREE.Object3D[] = [];
-    conduction.root.traverse((obj) => {
+    activeConduction().root.traverse((obj) => {
       if (
         obj instanceof THREE.Mesh &&
         obj.visible &&
@@ -3779,28 +4195,38 @@ function main() {
     return hits.length ? (hits[0]!.object as THREE.Mesh) : null;
   }
 
-  function pickStimHit(
-    clientX: number,
-    clientY: number,
-  ): { site: StimSite; worldPos: THREE.Vector3 } | null {
-    const rect = renderer.domElement.getBoundingClientRect();
-    pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
-    pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
-    raycaster.setFromCamera(pointer, camera);
-    const targets: THREE.Object3D[] = [];
-    conduction.root.traverse((obj) => {
-      if (
-        obj instanceof THREE.Mesh &&
-        obj.visible &&
-        (obj.userData.isConduction || obj.userData.isAnatomyGuide)
-      ) {
-        targets.push(obj);
-      }
-    });
-    const hits = raycaster.intersectObjects(targets, false);
-    const hit = hits[0];
-    if (!hit) return null;
-    const mesh = hit.object as THREE.Mesh;
+  function shownInRoot(obj: THREE.Object3D, root: THREE.Object3D): boolean {
+    for (let o: THREE.Object3D | null = obj; o && o !== root; o = o.parent) if (!o.visible) return false;
+    return root.visible;
+  }
+
+  /** Point on a tract's centreline in the conduction-root frame (the tube is a few px wide). */
+  function curvePointInRoot(mesh: THREE.Mesh, curve: THREE.Curve<THREE.Vector3>, u: number, out: THREE.Vector3) {
+    const root = activeConduction().root;
+    return root.worldToLocal(mesh.localToWorld(out.copy(curve.getPointAt(u))));
+  }
+
+  function nearestCurveU(mesh: THREE.Mesh, curve: THREE.Curve<THREE.Vector3>, p: THREE.Vector3) {
+    const q = new THREE.Vector3();
+    let bestU = 0.5;
+    let bestD = Infinity;
+    const coarse = 64;
+    for (let i = 0; i <= coarse; i++) {
+      const d = curvePointInRoot(mesh, curve, i / coarse, q).distanceToSquared(p);
+      if (d < bestD) [bestD, bestU] = [d, i / coarse];
+    }
+    const lo = Math.max(0, bestU - 1 / coarse);
+    const hi = Math.min(1, bestU + 1 / coarse);
+    for (let i = 0; i <= 16; i++) {
+      const u = lo + ((hi - lo) * i) / 16;
+      const d = curvePointInRoot(mesh, curve, u, q).distanceToSquared(p);
+      if (d < bestD) [bestD, bestU] = [d, u];
+    }
+    return { u: bestU, d2: bestD };
+  }
+
+  /** Site on a pathway or landmark mesh. Tracts sit on their centreline so the bead is flush. */
+  function stimPickOnPath(mesh: THREE.Mesh, rootPoint: THREE.Vector3, uvU?: number): StimPick | null {
     const isGuide = !!mesh.userData.isAnatomyGuide;
     const rawId = mesh.userData.segmentId as SegmentId | "guide" | undefined;
     const name = String(mesh.userData.segmentName ?? mesh.name ?? rawId ?? "site");
@@ -3811,28 +4237,17 @@ function main() {
         ? rawId
         : undefined;
     if (!segmentId) return null;
-
-    let pathU = hit.uv?.x;
-    if (pathU == null || Number.isNaN(pathU)) {
-      const curve = mesh.userData.curve as THREE.CatmullRomCurve3 | undefined;
-      if (curve) {
-        const local = conduction.root.worldToLocal(hit.point.clone());
-        let bestU = 0.5;
-        let bestD = Infinity;
-        for (let i = 0; i <= 40; i++) {
-          const u = i / 40;
-          const d = curve.getPointAt(u).distanceToSquared(local);
-          if (d < bestD) {
-            bestD = d;
-            bestU = u;
-          }
-        }
-        pathU = bestU;
-      } else {
-        pathU = isGuide || segmentId === "av" ? 0.5 : 0;
-      }
+    const curve = mesh.userData.curve as THREE.Curve<THREE.Vector3> | undefined;
+    let pathU: number;
+    let pos = rootPoint.clone();
+    if (curve) {
+      pathU = uvU != null && !Number.isNaN(uvU) ? uvU : nearestCurveU(mesh, curve, rootPoint).u;
+      pos = curvePointInRoot(mesh, curve, pathU, new THREE.Vector3());
+    } else {
+      pathU = isGuide || segmentId === "av" ? 0.5 : 0;
+      // Node spheres: the bead sits at the node centre.
+      if (!isGuide) pos = activeConduction().root.worldToLocal(mesh.getWorldPosition(new THREE.Vector3()));
     }
-
     const site: StimSite = {
       segmentId,
       curveIndex: typeof mesh.userData.curveIndex === "number" ? mesh.userData.curveIndex : undefined,
@@ -3840,7 +4255,96 @@ function main() {
       name,
       detail,
     };
-    return { site, worldPos: hit.point.clone() };
+    return { site, pos, normal: null };
+  }
+
+  /** Chamber wall: the marker lies flat on the resting surface under the click. */
+  function stimPickOnWall(hit: THREE.Intersection): StimPick | null {
+    const mesh = hit.object as THREE.Mesh;
+    const partId = String(mesh.userData.partId ?? "");
+    const segmentId: SegmentId | null =
+      partId === "lv" || partId === "rv" ? "myocardiumV" : partId === "la" || partId === "ra" ? "myocardiumA" : null;
+    if (!segmentId) return null;
+    const meshLocal = mesh.worldToLocal(hit.point.clone());
+    const label = anatomicLabelAt(partId, [meshLocal.x, meshLocal.y, meshLocal.z]);
+    if (!label) return null;
+    const root = activeConduction().root;
+    const pos = heartBeat.restPoint(root.worldToLocal(hit.point.clone()), partId);
+    let normal: THREE.Vector3 | null = null;
+    if (hit.face) {
+      normal = hit.face.normal.clone().transformDirection(mesh.matrixWorld);
+      normal.transformDirection(new THREE.Matrix4().copy(root.matrixWorld).invert());
+      // Face the camera side so the disc never hides inside the wall.
+      const toCam = root.worldToLocal(camera.position.clone()).sub(pos);
+      if (normal.dot(toCam) < 0) normal.negate();
+    }
+    return {
+      site: { segmentId, pathU: 0.5, name: label.name, detail: label.detail },
+      pos,
+      normal,
+      part: partId,
+    };
+  }
+
+  /** Nearest visible conduction pathway or node to a heart-frame point. */
+  function stimPickNearestConduction(p: THREE.Vector3): StimPick | null {
+    const root = activeConduction().root;
+    let best: { mesh: THREE.Mesh; u?: number; d2: number } | null = null;
+    const c = new THREE.Vector3();
+    root.traverse((obj) => {
+      if (!(obj instanceof THREE.Mesh) || !obj.userData.isConduction) return;
+      const id = obj.userData.segmentId as SegmentId | undefined;
+      if (!id || id === "myocardiumA" || id === "myocardiumV") return;
+      if (!shownInRoot(obj, root)) return;
+      const curve = obj.userData.curve as THREE.Curve<THREE.Vector3> | undefined;
+      if (curve) {
+        const { u, d2 } = nearestCurveU(obj, curve, p);
+        if (!best || d2 < best.d2) best = { mesh: obj, u, d2 };
+      } else {
+        const d2 = root.worldToLocal(obj.getWorldPosition(c)).distanceToSquared(p);
+        if (!best || d2 < best.d2) best = { mesh: obj, d2 };
+      }
+    });
+    if (!best) return null;
+    const b = best as { mesh: THREE.Mesh; u?: number; d2: number };
+    return stimPickOnPath(b.mesh, p, b.u);
+  }
+
+  function pickStimHit(clientX: number, clientY: number): StimPick | null {
+    const rect = renderer.domElement.getBoundingClientRect();
+    pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+    pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+    raycaster.setFromCamera(pointer, camera);
+    const root = activeConduction().root;
+    const paths: THREE.Object3D[] = [];
+    const walls: THREE.Object3D[] = [];
+    root.traverse((obj) => {
+      if (!(obj instanceof THREE.Mesh) || !shownInRoot(obj, root)) return;
+      if (obj.userData.isConduction || obj.userData.isAnatomyGuide) paths.push(obj);
+      else if (obj.userData.isAnatomyPart) walls.push(obj);
+    });
+    const pathHit = raycaster.intersectObjects(paths, false)[0];
+    const wallHit = raycaster.intersectObjects(walls, false)[0];
+    const fromPath = (hit: THREE.Intersection) =>
+      stimPickOnPath(hit.object as THREE.Mesh, root.worldToLocal(hit.point.clone()), hit.uv?.x);
+
+    const snap = state.stim.snap;
+    if (snap === "conduction") {
+      if (pathHit && pathHit.object.userData.isConduction && (!wallHit || pathHit.distance <= wallHit.distance + 0.25)) {
+        return fromPath(pathHit);
+      }
+      const hit = wallHit ?? pathHit;
+      if (!hit) return null;
+      const local = root.worldToLocal(hit.point.clone());
+      const part = hit === wallHit ? String(hit.object.userData.partId ?? "") : undefined;
+      return stimPickNearestConduction(part ? heartBeat.restPoint(local, part) : local);
+    }
+    if (snap === "surface") {
+      if (wallHit && (!pathHit || wallHit.distance < pathHit.distance)) return stimPickOnWall(wallHit);
+      return pathHit ? fromPath(pathHit) : null;
+    }
+    if (pathHit) return fromPath(pathHit);
+    return wallHit ? stimPickOnWall(wallHit) : null;
   }
 
   let stimPointerDown = { x: 0, y: 0, t: 0 };
@@ -3859,7 +4363,7 @@ function main() {
       const picked = pickStimHit(e.clientX, e.clientY);
       if (!picked) return;
       e.preventDefault();
-      applyStimSite(picked.site, picked.worldPos);
+      applyStimSite(picked);
       return;
     }
 
@@ -3900,12 +4404,18 @@ function main() {
     if (!tooltip.hidden) positionTooltip();
 
     const hit = pickSegment(e.clientX, e.clientY);
-    if (hit === hoverMesh) return;
-    if (!hit) {
+    if (hit) {
+      if (hit === hoverMesh && !hoverLandmark) return;
+      showHover(hit);
+      return;
+    }
+    const landmark = pickLandmark();
+    if (!landmark) {
       clearHover();
       return;
     }
-    showHover(hit);
+    if (landmark.mesh === hoverMesh && landmark.label.name === hoverLandmark) return;
+    showLandmarkHover(landmark.mesh, landmark.label);
   });
 
   renderer.domElement.addEventListener("pointerleave", () => clearHover());
@@ -4079,8 +4589,6 @@ function main() {
     } else if (e.key === "r" || e.key === "R") {
       e.preventDefault();
       resetCameraView();
-    } else if (e.key === "v" || e.key === "V") {
-      setVectors(!state.vectorsOn);
     } else if (e.key === "f" || e.key === "F") {
       setField(!state.fieldOn);
     } else if (e.key === "l" || e.key === "L") {
@@ -4092,7 +4600,6 @@ function main() {
   });
 
   let last = performance.now();
-  let lastFooterKey = "";
   function animate(now: number) {
     requestAnimationFrame(animate);
     const dt = Math.min(0.05, (now - last) / 1000);
@@ -4118,10 +4625,13 @@ function main() {
     }
 
     setMapQrsTiming({
-      qrsDurationSec: vectors.getQrsDurationSec(ekg.getCycleSec()),
+      qrsDurationSec: anatomicVectors.getQrsDurationSec(ekg.getCycleSec()),
       cycleSec: ekg.getCycleSec(),
     });
     const { phase, active, mark, tCycle, leads } = ekg.update(state.elapsed);
+    stripMark = mark;
+    // Einthoven / precordial axes show the resultant's projection onto each lead.
+    if (state.leadsOn) leadView.updateComponents(leads);
     const preExPhase =
       isAvrtAntiFinding(state.finding) &&
       !state.upload &&
@@ -4136,19 +4646,13 @@ function main() {
       : pvcPhase
         ? "PVC · wall → Purkinje"
         : phase;
-    const footerKey = `${mark}|${phase}|${preExPhase}|${pvcPhase}|${state.fieldOn}|${state.leadsOn}`;
-    if (footerKey !== lastFooterKey) {
-      lastFooterKey = footerKey;
-      els["ekg-footer"].innerHTML = preExPhase
-        ? `<strong>PR→QRS</strong> · Pre-excitation · delta — Kent → eccentric myocardial field, then His–Purkinje.`
-        : pvcPhase
-          ? `<strong>QRS</strong> · PVC — myocardial wave from the wall focus, then nearest Purkinje/bundle lights.`
-          : `<strong>${mark}</strong> · ${phase} — impulse travels the pathways${state.fieldOn ? " · field on" : ""}${state.leadsOn ? " · leads on" : ""}.`;
-    }
 
     const lit = active.filter((id) => segmentVisibility[id] !== false);
     const cycleSec = ekg.getCycleSec();
-    const stimBranches = state.stim.site && !state.upload ? branchesFromStim(state.stim.site) : undefined;
+    const stimSite = state.stim.site && !state.upload ? state.stim.site : null;
+    const stimBranches = stimSite ? branchesFromStim(stimSite) : undefined;
+    // Stimulated beats run the model on the matching pacing mode's timing.
+    const modelFinding: FindingId = stimSite ? stimProxyFinding(stimSite) : state.finding;
     const blockBranches =
       !stimBranches && state.customBlockMode && state.customBlocks.length > 0
         ? branchesFromBundleBlocks(state.customBlocks)
@@ -4188,40 +4692,58 @@ function main() {
     ) {
       pathBranches = scaleNsrPaperBranches(pathBranches, cycleSec);
     }
-    const blockGating = gatingLesionSegments(activeBundleBlocks());
-    const passiveEngage = passiveBlockEngage(tCycle, activeBundleBlocks());
-    conduction.setSegmentActive({
-      active: lit,
+    const blockGating = stimSite ? [] : gatingLesionSegments(activeBundleBlocks());
+    // Blocked tracts engage only as the myocardial field captures their territory.
+    const passiveEngage = !stimSite && activeBundleBlocks().length
+      ? anatomicVectors.getPassiveEngage()
+      : passiveBlockEngage(tCycle, activeBundleBlocks());
+    const impulseArgs = {
       tCycle,
-      finding: state.finding,
+      active: lit,
+      finding: modelFinding,
       mark,
       cycleSec,
       branches: pathBranches,
-      intensity: 0.95,
       lesionIds: blockGating,
+    };
+    const shown = activeConduction();
+    shown.setSegmentActive({
+      ...impulseArgs,
+      intensity: 0.95,
       passiveEngage,
     });
-    conduction.updateImpulse({
-      tCycle,
-      active: lit,
-      finding: state.finding,
-      mark,
-      cycleSec,
-      branches: pathBranches,
-      lesionIds: blockGating,
-    });
-    conduction.updateBlockSitePulse(now / 1000);
+    shown.updateImpulse(impulseArgs);
+    shown.updateBlockSitePulse(now / 1000);
 
-    const ectopyId =
-      !state.upload && !state.stim.site
-        ? (state.ectopySite ?? defaultEctopySite(state.finding))
-        : null;
+    const ectopyId = (() => {
+      if (state.upload || state.stim.site) return null;
+      if (VT_FINDING_IDS.has(state.finding) && state.vtSites.length > 0) {
+        const beat = Math.floor(state.elapsed / Math.max(0.2, cycleSec));
+        return state.vtSites[beat % state.vtSites.length]!;
+      }
+      return state.ectopySite ?? defaultEctopySite(state.finding);
+    })();
+    const preferVtSite =
+      VT_FINDING_IDS.has(state.finding) &&
+      (state.vtSites.length > 1 ||
+        state.finding === "vt" ||
+        state.finding === "vtMonoLbbb" ||
+        state.finding === "vtMonoRbbb");
     let ectopyFoci = !state.upload && !state.stim.site
-      ? myocardialCaptureFoci(state.finding, ectopyId)
-      : [];
-    // Multi-beat PVC / PAC strips: lock wave onset to the current ectopic beat
+      ? myocardialCaptureFoci(state.finding, ectopyId, preferVtSite)
+      : stimSite
+        ? stimCaptureFoci(stimSite)
+        : [];
+    // Capture beat: sinus owns the QRS — no myocardial VT focus on the model.
+    if (findingIsMonoVt(state.finding) && vtBeatKindAt(tCycle) === "capture") {
+      ectopyFoci = [];
+    }
+    // Multi-beat PVC / PAC / VT strips: lock wave onset to the current ectopic beat
     if (
-      (state.finding === "pvc" || state.finding === "pac" || state.finding === "av3") &&
+      (state.finding === "pvc" ||
+        state.finding === "pac" ||
+        state.finding === "av3" ||
+        findingIsMonoVt(state.finding)) &&
       ectopyFoci.length > 0
     ) {
       const t0 = ectopyBeatT0(state.finding, tCycle, state.finding === "pvc" ? pvcSchedule : null);
@@ -4229,42 +4751,38 @@ function main() {
     }
     const ectopy = ectopyFoci.length > 0 ? ectopyFoci : null;
     const side = avrtKentSide(state.finding);
-    const preExcitation =
-      isAvrtAntiFinding(state.finding) && side && !state.upload
-        ? {
-            pos: KENT_VENT_TIP[side],
-            color: 0xc070ff,
-            t0: 0,
-            t1: 0.4,
-          }
+    const preExBase =
+      isAvrtAntiFinding(state.finding) && side && !state.upload && !stimSite
+        ? { color: 0xc070ff, t0: 0, t1: 0.4 as const }
         : null;
 
-    vectors.update({
+    const vectorArgs = {
       mark,
       active: lit,
-      finding: state.finding,
+      finding: modelFinding,
       tCycle,
       cycleSec,
       leads,
       branches: pathBranches,
-      fronts: conduction.getActiveFronts({
-        tCycle,
-        finding: state.finding,
-        mark,
-        active: lit,
-        cycleSec,
-        branches: pathBranches,
-        lesionIds: blockGating,
-      }),
       ectopyFocus: ectopy,
-      preExcitation,
       lesionIds: blockGating,
+    };
+    anatomicVectors.update({
+      ...vectorArgs,
+      preExcitation: preExBase && side
+        ? { ...preExBase, pos: anatomicConduction.kentVentTip[side] }
+        : null,
+      fronts: anatomicConduction.getActiveFronts(impulseArgs),
     });
 
-    if (conduction.pulse.visible) {
+    const pulse = activeConduction().pulse;
+    if (pulse.visible) {
       const s = 1 + 0.2 * Math.sin(now * 0.014);
-      conduction.pulse.scale.setScalar(s);
+      pulse.scale.setScalar(s);
     }
+    // After impulses and arrows are parked on the resting tree, shift them with the wall.
+    // Contraction uses the same bead/field drive so beat, circles, and field stay coupled.
+    heartBeat.update(mark, dt, now, phase, tCycle, cycleSec, anatomicVectors.getMechDrive());
 
     controls.update();
     renderer.render(scene, camera);

@@ -1,3 +1,5 @@
+import { LIMB_ELECTRODES, PRECORDIAL_ELECTRODES } from "./leadPositions";
+
 export type LeadId =
   | "I"
   | "II"
@@ -177,6 +179,79 @@ export function fitCardiacVector(hints: Partial<Record<LeadId, number>>): Cardia
   const z = nP && szz > 1e-8 ? szr / szz : 0.2 * Math.hypot(x, y);
 
   return { x, y, z };
+}
+
+function unit3(x: number, y: number, z: number): [number, number, number] {
+  const l = Math.hypot(x, y, z) || 1;
+  return [x / l, y / l, z / l];
+}
+
+function det3(
+  a00: number, a01: number, a02: number,
+  a10: number, a11: number, a12: number,
+  a20: number, a21: number, a22: number,
+): number {
+  return a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20);
+}
+
+/**
+ * Dipole in the heart frame (+X left, +Y superior, +Z anterior) that best
+ * matches the strip for the electrodes drawn around the heart.
+ * Limb axes run from the negative electrode to the positive one. Each
+ * precordial axis runs from the heart center to that chest electrode.
+ */
+export function fitModelDipoleToLeads(
+  hints: Partial<Record<LeadId, number>>,
+): { x: number; y: number; z: number } | null {
+  const at = (id: string) =>
+    [...LIMB_ELECTRODES, ...PRECORDIAL_ELECTRODES].find((e) => e.id === id)!.pos;
+  const ra = at("RA");
+  const la = at("LA");
+  const ll = at("LL");
+  const between = (pos: [number, number, number], neg: [number, number, number]) =>
+    unit3(pos[0] - neg[0], pos[1] - neg[1], pos[2] - neg[2]);
+  const mid = (a: [number, number, number], b: [number, number, number]): [number, number, number] => [
+    (a[0] + b[0]) / 2,
+    (a[1] + b[1]) / 2,
+    (a[2] + b[2]) / 2,
+  ];
+  const axes: Partial<Record<LeadId, [number, number, number]>> = {
+    I: between(la, ra),
+    II: between(ll, ra),
+    III: between(ll, la),
+    aVR: between(ra, mid(la, ll)),
+    aVL: between(la, mid(ra, ll)),
+    aVF: between(ll, mid(ra, la)),
+  };
+  for (const id of ["V1", "V2", "V3", "V4", "V5", "V6"] as const) {
+    const p = at(id);
+    axes[id] = unit3(p[0], p[1], p[2]);
+  }
+
+  const A = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+  const rhs = [0, 0, 0];
+  let n = 0;
+  for (const lead of Object.keys(axes) as LeadId[]) {
+    const axis = axes[lead];
+    const b = hints[lead];
+    if (!axis || b == null || !Number.isFinite(b)) continue;
+    const [ax, ay, az] = axis;
+    A[0] += ax * ax; A[1] += ax * ay; A[2] += ax * az;
+    A[3] += ay * ax; A[4] += ay * ay; A[5] += ay * az;
+    A[6] += az * ax; A[7] += az * ay; A[8] += az * az;
+    rhs[0] += ax * b; rhs[1] += ay * b; rhs[2] += az * b;
+    n++;
+  }
+  if (n < 3) return null;
+  const d = det3(A[0]!, A[1]!, A[2]!, A[3]!, A[4]!, A[5]!, A[6]!, A[7]!, A[8]!);
+  if (Math.abs(d) < 1e-8) return null;
+  // +Y here is the model axis (superior). Callers that use the inferior lead
+  // frame must negate it; this function stays in the heart frame.
+  return {
+    x: det3(rhs[0]!, A[1]!, A[2]!, rhs[1]!, A[4]!, A[5]!, rhs[2]!, A[7]!, A[8]!) / d,
+    y: det3(A[0]!, rhs[0]!, A[2]!, A[3]!, rhs[1]!, A[5]!, A[6]!, rhs[2]!, A[8]!) / d,
+    z: det3(A[0]!, A[1]!, rhs[0]!, A[3]!, A[4]!, rhs[1]!, A[6]!, A[7]!, rhs[2]!) / d,
+  };
 }
 
 /** Map base×hintWeights through a fitted dipole so all leads obey lead geometry. */

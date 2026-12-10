@@ -64,8 +64,10 @@ export type EkgDisplayMode = "grid" | "channels";
 
 export type EkgTrace = {
   canvas: HTMLCanvasElement;
-  setFinding: (id: FindingId) => void;
+  setFinding: (id: FindingId, opts?: { preserveTrace?: boolean }) => void;
   setCycleSec: (sec: number) => void;
+  /** Shift the looping beat phase (seconds); reset when the finding or upload changes. */
+  setPhaseOffsetSec: (sec: number) => void;
   getCycleSec: () => number;
   setUpload: (upload: UploadedEkg | null) => void;
   setCustomSample: (fn: ((t: number) => WaveSample) | null, opts?: CustomSampleOpts) => void;
@@ -99,6 +101,8 @@ export function createEkgTrace(host: HTMLElement): EkgTrace {
   let customSample: ((t: number) => WaveSample) | null = null;
   let customAbsolute = false;
   let customTCycleAt: ((elapsedSec: number) => number) | null = null;
+  /** Shifts the looping beat phase so a rhythm can continue from where another sampler left it. */
+  let phaseOffsetSec = 0;
   let scrubHandler: ((deltaSec: number) => void) | null = null;
   let calipersHandler: ((readout: CalipersReadout | null) => void) | null = null;
   let calipers: CalipersState = { enabled: false, x0: null, x1: null, march: false };
@@ -190,11 +194,12 @@ export function createEkgTrace(host: HTMLElement): EkgTrace {
     ctx!.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
 
-  function setFinding(id: FindingId) {
+  function setFinding(id: FindingId, opts?: { preserveTrace?: boolean }) {
     const changed = findingId !== id;
     findingId = id;
     if (!upload) cycleSec = getFinding(id).cycleSec;
-    if (changed) invalidateBuffers();
+    if (changed) phaseOffsetSec = 0;
+    if (changed && !opts?.preserveTrace) invalidateBuffers();
   }
 
   function setCycleSec(sec: number) {
@@ -206,15 +211,24 @@ export function createEkgTrace(host: HTMLElement): EkgTrace {
   }
 
   function setUpload(next: UploadedEkg | null) {
+    if (next === upload) return;
     upload = next;
+    phaseOffsetSec = 0;
     invalidateBuffers();
+  }
+
+  function setPhaseOffsetSec(sec: number) {
+    phaseOffsetSec = sec;
   }
 
   function setCustomSample(fn: ((t: number) => WaveSample) | null, opts?: CustomSampleOpts) {
     customSample = fn;
     customAbsolute = !!fn && !!opts?.absolute;
     customTCycleAt = fn && opts?.absolute ? (opts.tCycleAt ?? null) : null;
-    if (!opts?.preserveTrace) invalidateBuffers();
+    if (!opts?.preserveTrace) {
+      phaseOffsetSec = 0;
+      invalidateBuffers();
+    }
   }
 
   function onScrub(handler: (deltaSec: number) => void) {
@@ -830,7 +844,7 @@ export function createEkgTrace(host: HTMLElement): EkgTrace {
 
   function sampleNormAt(tAbs: number, cycle: number): WaveSample {
     if (customAbsolute) return sampleAt(0, tAbs);
-    const tc = ((tAbs % cycle) + cycle) % cycle;
+    const tc = (((tAbs + phaseOffsetSec) % cycle) + cycle) % cycle;
     return sampleAt(tc / cycle, tAbs);
   }
 
@@ -922,7 +936,7 @@ export function createEkgTrace(host: HTMLElement): EkgTrace {
     const tCycle =
       customAbsolute && customTCycleAt
         ? ((customTCycleAt(elapsedSec) % 1) + 1) % 1
-        : (((elapsedSec % cycle) + cycle) % cycle) / cycle;
+        : ((((elapsedSec + phaseOffsetSec) % cycle) + cycle) % cycle) / cycle;
     const sample = sampleAt(tCycle, elapsedSec);
     const shown = new Set(displayLeads());
     const layout = upload?.layout ?? "full12";
@@ -1158,6 +1172,7 @@ export function createEkgTrace(host: HTMLElement): EkgTrace {
     setCycleSec,
     getCycleSec,
     setUpload,
+    setPhaseOffsetSec,
     setCustomSample,
     onScrub,
     setCalipersEnabled,
