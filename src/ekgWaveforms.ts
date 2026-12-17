@@ -1904,17 +1904,23 @@ function sampleVtStrip(t: number, morph: VtMorph, label: string): WaveSample {
   let leads = emptyLeads();
   const windows: Window[] = [];
 
-  // Dissociated atrial rhythm (independent of the VT)
+  // Dissociated atrial rhythm (independent of the VT). The P waves are always drawn, but a P
+  // only gets its own label where it can be seen: at 150/min most of them sit inside a wide QRS
+  // or its T wave, and labelling those would paint the wide complex as atrial.
+  const pWindows: { win: Window; conducted: boolean }[] = [];
+  const conductedP = new Set<number>(VT_STRIP_BEATS.flatMap((b) => (b.pSec == null ? [] : [b.pSec])));
   for (const pSec of VT_STRIP_P_SEC) {
     leads = addLeads(leads, pWaveLeads(tt, abs(pSec), 0.15, abs(0.022)));
-    const p0 = abs(pSec) - abs(0.03);
-    const p1 = abs(pSec) + abs(0.05);
-    windows.push({
-      start: Math.max(0, p0),
-      end: Math.min(1, p1),
-      phase: "Dissociated P · AV dissociation",
-      active: ["sa", "internodal", "myocardiumA"],
-      mark: "P",
+    const conducted = conductedP.has(pSec);
+    pWindows.push({
+      win: {
+        start: Math.max(0, abs(pSec) - abs(0.03)),
+        end: Math.min(1, abs(pSec) + abs(0.05)),
+        phase: conducted ? "Conducted P · captures the ventricles" : "Dissociated P · AV dissociation",
+        active: ["sa", "internodal", "myocardiumA"],
+        mark: "P",
+      },
+      conducted,
     });
   }
 
@@ -1999,8 +2005,17 @@ function sampleVtStrip(t: number, morph: VtMorph, label: string): WaveSample {
     });
   }
 
-  windows.sort((a, b) => a.start - b.start);
-  return pack(leads, phaseFor(tt, windows));
+  // First match wins. A conducted P (it causes a capture / fusion beat) is the one atrial wave
+  // the strip exists to show, so it wins over the T wave it lands on. The ventricular windows
+  // come next. A dissociated P only labels what is left, and only when most of it is clear.
+  const covered = (s: number, e: number) =>
+    windows.reduce((sum, w) => sum + Math.max(0, Math.min(e, w.end) - Math.max(s, w.start)), 0) / (e - s);
+  const ordered: Window[] = [
+    ...pWindows.filter((p) => p.conducted).map((p) => p.win),
+    ...windows,
+    ...pWindows.filter((p) => !p.conducted && covered(p.win.start, p.win.end) <= 0.4).map((p) => p.win),
+  ];
+  return pack(leads, phaseFor(tt, ordered));
 }
 
 function sampleVt(t: number): WaveSample {

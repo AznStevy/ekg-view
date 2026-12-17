@@ -1,6 +1,6 @@
 import type { SegmentId } from "./findings";
 import type { CycleMark, LeadId, WaveSample } from "./ekgWaveforms";
-import { LEADS } from "./ekgWaveforms";
+import { CYCLE_MARKS, LEADS } from "./ekgWaveforms";
 
 /** How the uploaded recording should be shown */
 export type UploadLayout = "full12" | "limb6" | "precordial6" | "telemetry" | "rhythm" | "partial";
@@ -44,6 +44,19 @@ export type UploadedEkg = {
   durationSec: number;
   rateBpm: number;
   rPeaks: number[];
+  /**
+   * Where each sample sits in the cycle (index into CYCLE_MARKS), aligned with `signal`.
+   * Filled in by the segmentation step; absent until it has run.
+   */
+  marks?: Uint8Array;
+  /** Same, aligned with `rhythmSignal`. */
+  rhythmMarks?: Uint8Array;
+  /**
+   * Per-lead marks for paper snapshots, where each column of the page is a different slice of
+   * time, so one lead's beats do not line up with another column's. Leads recorded together
+   * (a column) share one array. Absent for recordings whose leads are simultaneous: `marks` fits all.
+   */
+  leadMarks?: Partial<Record<LeadId, Uint8Array>>;
   /** Hz when known (PhysioNet / digital files) */
   sampleRateHz?: number;
   sourceKind: "image" | "csv" | "json" | "xml" | "text";
@@ -1620,7 +1633,25 @@ export function sampleUploaded(upload: UploadedEkg, tNorm: number): WaveSample {
   }
 
   const meta = markFromSlope(v, dv, nearPeak);
+  const seg = upload.marks?.[Math.min(n - 1, Math.round(idxF))];
+  if (seg != null) meta.mark = CYCLE_MARKS[seg]?.id ?? meta.mark;
   return { v: leads.II || v, leads, ...meta };
+}
+
+/** Segmented cycle mark (index into CYCLE_MARKS) of one lead at `tNorm`, or null without per-lead marks. */
+export function sampleUploadedLeadMark(upload: UploadedEkg, lead: LeadId, tNorm: number): number | null {
+  const marks = upload.leadMarks?.[lead];
+  if (!marks || marks.length < 2) return null;
+  const t = ((tNorm % 1) + 1) % 1;
+  return marks[Math.round(t * (marks.length - 1))]!;
+}
+
+/** Segmented cycle mark under the rhythm strip at `tNorm`, or null when not segmented. */
+export function sampleUploadedRhythmMark(upload: UploadedEkg, tNorm: number): CycleMark | null {
+  const marks = upload.rhythmMarks;
+  if (!marks || marks.length < 2) return null;
+  const t = ((tNorm % 1) + 1) % 1;
+  return CYCLE_MARKS[marks[Math.round(t * (marks.length - 1))]!]?.id ?? null;
 }
 
 export function createUploadedFromLeads(opts: {

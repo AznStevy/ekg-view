@@ -300,6 +300,86 @@ body.is-resizing canvas {
   border-color: rgba(240, 192, 64, 0.55);
   background: rgba(240, 192, 64, 0.12);
 }
+.seg-check {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--muted);
+  background: rgba(8, 14, 18, 0.45);
+  border: 1px solid rgba(94, 160, 180, 0.28);
+  border-radius: 6px;
+  padding: 0.22rem 0.55rem;
+  cursor: pointer;
+  user-select: none;
+  transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+}
+
+/* The checkbox stays for state and keyboard access; the pill and swatch are the visible control. */
+.seg-check input {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  margin: 0;
+  cursor: inherit;
+}
+
+/* Swatch of the four wave colours (P, QRS, ST, T): greyed when off, lit when on. */
+.seg-check::before {
+  content: "";
+  width: 1.05rem;
+  height: 0.5rem;
+  border-radius: 3px;
+  background: linear-gradient(90deg, #f0c040 0 25%, #3db8c8 25% 50%, #6ec896 50% 75%, #8eb0ff 75% 100%);
+  filter: grayscale(1) brightness(0.7);
+  opacity: 0.6;
+  transition: filter 0.15s ease, opacity 0.15s ease;
+}
+
+.seg-check:hover {
+  color: var(--text);
+  border-color: rgba(94, 160, 180, 0.5);
+}
+
+.seg-check:has(input:checked) {
+  color: var(--text);
+  border-color: rgba(61, 184, 200, 0.6);
+  background: rgba(61, 184, 200, 0.12);
+}
+
+.seg-check:has(input:checked)::before {
+  filter: none;
+  opacity: 1;
+}
+
+.seg-check:has(input:focus-visible) {
+  outline: 2px solid rgba(61, 184, 200, 0.7);
+  outline-offset: 2px;
+}
+.seg-check.is-busy span::after {
+  content: "…";
+  display: inline-block;
+  animation: seg-busy 1s steps(4, end) infinite;
+}
+
+@keyframes seg-busy {
+  0% { opacity: 0.2; }
+  50% { opacity: 1; }
+  100% { opacity: 0.2; }
+}
+
+.seg-check.is-disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.seg-check.is-disabled input {
+  cursor: not-allowed;
+}
 
 .caliper-readout {
   color: #f0c040;

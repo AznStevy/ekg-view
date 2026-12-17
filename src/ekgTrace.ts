@@ -9,7 +9,14 @@ import {
   type LeadId,
   type WaveSample,
 } from "./ekgWaveforms";
-import { sampleUploaded, sampleUploadedRhythm, type UploadedEkg } from "./ekgUpload";
+import {
+  sampleUploaded,
+  sampleUploadedLeadMark,
+  sampleUploadedRhythm,
+  sampleUploadedRhythmMark,
+  type UploadedEkg,
+} from "./ekgUpload";
+import { sampleUploadSim, UPLOAD_SIM_CYCLE_SEC, uploadSimReady } from "./uploadSim";
 
 const GRID = {
   /** 1 mm small boxes */
@@ -69,6 +76,14 @@ export type EkgTrace = {
   /** Shift the looping beat phase (seconds); reset when the finding or upload changes. */
   setPhaseOffsetSec: (sec: number) => void;
   getCycleSec: () => number;
+  /** Colour the trace by where each stretch sits in the cycle (P, QRS, T, …). */
+  setSegmentHighlight: (on: boolean) => void;
+  /** False for an upload that has not been segmented yet. */
+  segmentHighlightAvailable: () => boolean;
+  /** True when the heart is following the upload's labelled strip rather than a built-in rhythm. */
+  uploadSimActive: () => boolean;
+  /** Repaint the visible window after the upload's marks changed (segmentation finished). */
+  refreshSegments: () => void;
   setUpload: (upload: UploadedEkg | null) => void;
   setCustomSample: (fn: ((t: number) => WaveSample) | null, opts?: CustomSampleOpts) => void;
   /** Wire scrubbing; return false to ignore */
@@ -152,6 +167,17 @@ export function createEkgTrace(host: HTMLElement): EkgTrace {
   ) as Record<LeadId, Float32Array>;
   /** Full uploaded rhythm strip (may be longer than grid II) */
   const rhythmBuffer = new Float32Array(SAMPLES);
+  /** Cycle mark (index into CYCLE_MARKS) for every column, grid time base / rhythm strip. */
+  const TP_MARK = CYCLE_MARKS.findIndex((m) => m.id === "TP");
+  const markBuf = new Uint8Array(SAMPLES).fill(TP_MARK);
+  /** Per-lead marks, used when an upload's columns are different slices of time. */
+  const leadMarkBufs = Object.fromEntries(
+    LEADS.map((l) => [l, new Uint8Array(SAMPLES).fill(TP_MARK)]),
+  ) as Record<LeadId, Uint8Array>;
+  const rhythmMarkBuf = new Uint8Array(SAMPLES).fill(TP_MARK);
+  /** When columns overlap in one bin, the more specific mark wins. */
+  const MARK_RANK: Record<string, number> = { QRS: 0, P: 1, T: 2, ST: 3, PR: 4, TP: 5 };
+  let segmentHighlight = false;
   /** Absolute time at the right edge of the buffers (newest sample). */
   let bufferEndSec = Number.NaN;
   let bufferWindowSec = 0;
@@ -160,12 +186,25 @@ export function createEkgTrace(host: HTMLElement): EkgTrace {
   let paintCycleSec = 1;
   /** Longer cycle for the bottom rhythm strip when present */
   let paintRhythmCycleSec = 1;
+  /** This frame's strip-driven simulation sample for an upload (null for built-in rhythms). */
+  let simOut: ReturnType<typeof sampleUploadSim> = null;
 
   function invalidateBuffers() {
     buffersDirty = true;
     bufferEndSec = Number.NaN;
     for (const l of LEADS) buffers[l].fill(0);
     rhythmBuffer.fill(0);
+    markBuf.fill(TP_MARK);
+    for (const l of LEADS) leadMarkBufs[l].fill(TP_MARK);
+    rhythmMarkBuf.fill(TP_MARK);
+  }
+
+  function segmentHighlightAvailable(): boolean {
+    return !upload || !!upload.marks;
+  }
+
+  function setSegmentHighlight(on: boolean) {
+    segmentHighlight = on;
   }
 
   function sampleAt(tNorm: number, tAbs?: number): WaveSample {
@@ -206,8 +245,13 @@ export function createEkgTrace(host: HTMLElement): EkgTrace {
     cycleSec = Math.max(0.25, sec);
   }
 
+  /** The heart follows the strip's labels, on the sinus cycle's own timing, once an upload is labelled. */
+  function uploadSimActive(): boolean {
+    return !customAbsolute && uploadSimReady(upload);
+  }
+
   function getCycleSec() {
-    return cycleSec;
+    return uploadSimActive() ? UPLOAD_SIM_CYCLE_SEC : cycleSec;
   }
 
   function setUpload(next: UploadedEkg | null) {
@@ -522,6 +566,10 @@ export function createEkgTrace(host: HTMLElement): EkgTrace {
     tCycle: number,
   ): Pick<WaveSample, "phase" | "active" | "mark" | "leads"> & { tCycle: number } {
     drawCalipers(caliperTop);
+    if (simOut) {
+      const s = simOut.sample;
+      return { phase: s.phase, active: s.active, mark: s.mark, tCycle: simOut.tCycle, leads: s.leads };
+    }
     return { phase: sample.phase, active: sample.active, mark: sample.mark, tCycle, leads: sample.leads };
   }
 
@@ -735,6 +783,34 @@ export function createEkgTrace(host: HTMLElement): EkgTrace {
       c.lineCap = "round";
       c.stroke();
 
+      if (segmentHighlight && segmentHighlightAvailable()) {
+        // Recolour each run of one cycle mark over the base trace. TP is drawn too: the base
+        // stroke is the same teal as QRS, so leaving it would read as QRS.
+        const marks = opts?.useRhythmBuffer
+          ? rhythmMarkBuf
+          : upload?.leadMarks?.[lead]
+            ? leadMarkBufs[lead]
+            : markBuf;
+        c.lineWidth = 2.4;
+        let runStart = i0;
+        for (let i = i0 + 1; i <= i1 + 1; i++) {
+          if (i <= i1 && marks[i] === marks[runStart]) continue;
+          const mark = CYCLE_MARKS[marks[runStart]!]!.id;
+          // End one sample past the run so neighbouring colours meet without a gap.
+          const end = Math.min(i1, i);
+          c.beginPath();
+          for (let k = runStart; k <= end; k++) {
+            const px = x + ((k - i0) / span) * w;
+            const py = mid - buf[k]! * amp;
+            if (k === runStart) c.moveTo(px, py);
+            else c.lineTo(px, py);
+          }
+          c.strokeStyle = MARK_COLORS[mark].text;
+          c.stroke();
+          runStart = i;
+        }
+      }
+
       const idx = Math.min(i1, Math.max(i0, i0 + Math.round((cursorLocal / w) * span)));
       const cy = mid - buf[idx]! * amp;
 
@@ -853,6 +929,9 @@ export function createEkgTrace(host: HTMLElement): EkgTrace {
     const ageCenter = ((SAMPLES - 1 - i) / (SAMPLES - 1)) * viewWindowSec;
     for (const lead of LEADS) buffers[lead][i] = 0;
     rhythmBuffer[i] = 0;
+    let binMark = TP_MARK;
+    let rhythmMark = -1;
+    const leadBinMark: Partial<Record<LeadId, number>> = {};
     const rhythmCycle =
       upload?.rhythmSignal && upload.rhythmDurationSec
         ? upload.rhythmDurationSec
@@ -862,19 +941,35 @@ export function createEkgTrace(host: HTMLElement): EkgTrace {
       const age = ageCenter + (frac - 0.5) * dtBin;
       const tAbs = endSec - age;
       const smp = sampleNormAt(tAbs, cycle);
+      const m = upload && !upload.marks ? TP_MARK : CYCLE_MARKS.findIndex((x) => x.id === smp.mark);
+      if (m >= 0 && MARK_RANK[CYCLE_MARKS[m]!.id]! < MARK_RANK[CYCLE_MARKS[binMark]!.id]!) binMark = m;
+      const tNorm = customAbsolute ? 0 : ((((tAbs + phaseOffsetSec) % cycle) + cycle) % cycle) / cycle;
       for (const lead of LEADS) {
         if (!shown.has(lead)) continue;
         const v = smp.leads[lead]!;
         if (Math.abs(v) >= Math.abs(buffers[lead][i]!)) buffers[lead][i] = v;
+        if (upload?.leadMarks?.[lead]) {
+          const lm = sampleUploadedLeadMark(upload, lead, tNorm) ?? TP_MARK;
+          const cur = leadBinMark[lead];
+          if (cur === undefined || MARK_RANK[CYCLE_MARKS[lm]!.id]! < MARK_RANK[CYCLE_MARKS[cur]!.id]!) {
+            leadBinMark[lead] = lm;
+          }
+        }
       }
       if (upload?.rhythmSignal) {
         const rt = ((tAbs % rhythmCycle) + rhythmCycle) % rhythmCycle;
         const rv = sampleUploadedRhythm(upload, rt / rhythmCycle);
         if (Math.abs(rv) >= Math.abs(rhythmBuffer[i]!)) rhythmBuffer[i] = rv;
+        const rm = sampleUploadedRhythmMark(upload, rt / rhythmCycle);
+        const rmi = rm ? CYCLE_MARKS.findIndex((x) => x.id === rm) : TP_MARK;
+        if (rhythmMark < 0 || MARK_RANK[CYCLE_MARKS[rmi]!.id]! < MARK_RANK[CYCLE_MARKS[rhythmMark]!.id]!) rhythmMark = rmi;
       } else if (shown.has("II")) {
         rhythmBuffer[i] = buffers.II[i]!;
       }
     }
+    markBuf[i] = binMark;
+    for (const lead of LEADS) leadMarkBufs[lead][i] = leadBinMark[lead] ?? TP_MARK;
+    rhythmMarkBuf[i] = upload?.rhythmSignal ? (rhythmMark < 0 ? TP_MARK : rhythmMark) : binMark;
   }
 
   function rebuildBuffers(endSec: number, cycle: number, shown: Set<LeadId>) {
@@ -921,6 +1016,9 @@ export function createEkgTrace(host: HTMLElement): EkgTrace {
       buf.copyWithin(0, n);
     }
     rhythmBuffer.copyWithin(0, n);
+    markBuf.copyWithin(0, n);
+    for (const lead of LEADS) leadMarkBufs[lead].copyWithin(0, n);
+    rhythmMarkBuf.copyWithin(0, n);
     const newEnd = bufferEndSec + n * dtBin;
     for (let i = SAMPLES - n; i < SAMPLES; i++) fillBin(i, newEnd, cycle, shown, dtBin);
     bufferEndSec = newEnd;
@@ -938,6 +1036,8 @@ export function createEkgTrace(host: HTMLElement): EkgTrace {
         ? ((customTCycleAt(elapsedSec) % 1) + 1) % 1
         : ((((elapsedSec + phaseOffsetSec) % cycle) + cycle) % cycle) / cycle;
     const sample = sampleAt(tCycle, elapsedSec);
+    // Uploads drive the heart from the lead II strip, not from the grid loop above.
+    simOut = upload && !customAbsolute ? sampleUploadSim(upload, elapsedSec) : null;
     const shown = new Set(displayLeads());
     const layout = upload?.layout ?? "full12";
     const available = displayLeads();
@@ -987,7 +1087,7 @@ export function createEkgTrace(host: HTMLElement): EkgTrace {
     c.clearRect(0, 0, cssW, cssH);
 
     const barH = Math.max(28, Math.min(36, cssH * 0.07));
-    drawCycleBar(0, barH, sample.mark);
+    drawCycleBar(0, barH, (simOut?.sample ?? sample).mark);
 
     const gridTop = barH + 4;
     caliperTop = gridTop;
@@ -1172,6 +1272,10 @@ export function createEkgTrace(host: HTMLElement): EkgTrace {
     setCycleSec,
     getCycleSec,
     setUpload,
+    setSegmentHighlight,
+    segmentHighlightAvailable,
+    uploadSimActive,
+    refreshSegments: invalidateBuffers,
     setPhaseOffsetSec,
     setCustomSample,
     onScrub,

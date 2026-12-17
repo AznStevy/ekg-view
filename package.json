@@ -10,6 +10,7 @@
     "mirror:physio": "node scripts/mirror-physio.mjs"
   },
   "dependencies": {
+    "onnxruntime-web": "^1.31.1",
     "three": "^0.172.0"
   },
   "devDependencies": {

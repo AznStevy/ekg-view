@@ -6,6 +6,7 @@ import { createConductionSystem, SEGMENT_META, type ConductionSystem } from "./c
 import { anatomicActivationAxis, anatomicLabelAt, type AnatomyLabel } from "./anatomicHeart";
 import { createHeartBeat } from "./heartbeat";
 import { createEkgTrace } from "./ekgTrace";
+import { segmentUpload } from "./ecgSegment";
 import { createLeadPositions } from "./leadPositions";
 import {
   layoutLabel,
@@ -1136,6 +1137,10 @@ function buildUI(root: HTMLElement): {
           <div class="ekg-meta">
             <span class="meta-pill" id="meta-finding">NSR</span>
             <span class="meta-pill" id="meta-rate">70 bpm</span>
+            <label class="seg-check" id="seg-check" title="Colour the trace by where each stretch sits in the cycle">
+              <input type="checkbox" id="chk-ekg-segments" />
+              <span>Segments</span>
+            </label>
             <div class="ekg-calipers" id="ekg-calipers">
               <button type="button" class="caliper-btn" id="btn-calipers" aria-pressed="false" title="Measure intervals on the strip">
                 Calipers
@@ -1408,6 +1413,8 @@ function buildUI(root: HTMLElement): {
     "meta-rate",
     "btn-calipers",
     "btn-calipers-march",
+    "chk-ekg-segments",
+    "seg-check",
     "caliper-readout",
     "btn-ekg-grid",
     "btn-ekg-channels",
@@ -1596,6 +1603,9 @@ function main() {
   ) as Record<SegmentId, boolean>;
 
   const ekg = createEkgTrace(ekgHost);
+  /** The upload the background segmenter is working on, and uploads it could not segment. */
+  let segmentingFor: UploadedEkg | null = null;
+  const segmentFailed = new WeakSet<UploadedEkg>();
 
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x0a1218);
@@ -2323,6 +2333,7 @@ function main() {
     }
 
     syncStimPanel();
+    syncSegmentCheckbox();
     canvasHost.classList.toggle("stim-armed", state.stim.armed);
     stimMarker.visible = !!stimSite && !state.upload;
 
@@ -2716,6 +2727,41 @@ function main() {
   });
   syncEkgDisplayModeUI();
 
+  /** Segment colours need a labelled cycle; an upload only has one once segmentation has run. */
+  function syncSegmentCheckbox() {
+    const ok = ekg.segmentHighlightAvailable();
+    const box = els["chk-ekg-segments"] as HTMLInputElement;
+    const up = state.upload;
+    const running = !ok && !!up && segmentingFor === up;
+    box.disabled = !ok;
+    els["seg-check"].classList.toggle("is-disabled", !ok);
+    els["seg-check"].classList.toggle("is-busy", running);
+    els["seg-check"].title = ok
+      ? "Colour the trace by where each stretch sits in the cycle"
+      : running
+        ? "Segmenting this trace in the background…"
+        : up && segmentFailed.has(up)
+          ? "Segmentation could not run for this upload"
+          : "This upload has not been segmented";
+  }
+
+  /** Label P / QRS / T on an upload without holding up the trace: it plays now, colours arrive later. */
+  function segmentInBackground(upload: UploadedEkg) {
+    if (upload.marks) return;
+    segmentingFor = upload;
+    syncSegmentCheckbox();
+    void segmentUpload(upload).then((ok) => {
+      if (segmentingFor === upload) segmentingFor = null;
+      if (!ok) segmentFailed.add(upload);
+      if (state.upload !== upload) return;
+      if (ok) ekg.refreshSegments();
+      syncSegmentCheckbox();
+    });
+  }
+  els["chk-ekg-segments"].addEventListener("change", () => {
+    ekg.setSegmentHighlight((els["chk-ekg-segments"] as HTMLInputElement).checked);
+  });
+
   els["btn-calipers"].addEventListener("click", () => {
     const next = !ekg.getCalipers().enabled;
     ekg.setCalipersEnabled(next);
@@ -3042,6 +3088,7 @@ function main() {
     state.elapsed = 0;
     syncRateUI(parsed.rateBpm);
     syncFindingUI();
+    segmentInBackground(parsed);
     const thumb = els["upload-thumb"] as HTMLImageElement;
     thumb.hidden = true;
     els["upload-thumb-btn"].hidden = true;
@@ -3894,6 +3941,7 @@ function main() {
       els["upload-match"].textContent = "For education only — not a diagnosis";
       setPlaying(true);
       syncFindingUI();
+      segmentInBackground(parsed);
     } catch (err) {
       els["upload-meta"].textContent =
         err instanceof Error ? err.message : "Could not find a 12-lead grid or rhythm strip in this file";
@@ -4029,6 +4077,7 @@ function main() {
         els["upload-match"].textContent = "For education only — not a diagnosis";
         setPlaying(true);
         syncFindingUI();
+        segmentInBackground(parsed);
         btn.textContent = "Reprocessed";
         hint.textContent = `Updated ${parsed.availableLeads.length} leads · ~${parsed.rateBpm} bpm — adjust again anytime.`;
         els["upload-meta"].textContent = `${parsed.name} · ${layoutLabel(parsed.layout)} · ${parsed.availableLeads.length} lead${parsed.availableLeads.length === 1 ? "" : "s"} · ~${parsed.rateBpm} bpm · reprocessed`;
@@ -4652,7 +4701,12 @@ function main() {
     const stimSite = state.stim.site && !state.upload ? state.stim.site : null;
     const stimBranches = stimSite ? branchesFromStim(stimSite) : undefined;
     // Stimulated beats run the model on the matching pacing mode's timing.
-    const modelFinding: FindingId = stimSite ? stimProxyFinding(stimSite) : state.finding;
+    // An upload's heart runs the sinus model, time-warped to the lead II strip's labels.
+    const modelFinding: FindingId = stimSite
+      ? stimProxyFinding(stimSite)
+      : state.upload && ekg.uploadSimActive()
+        ? "nsr"
+        : state.finding;
     const blockBranches =
       !stimBranches && state.customBlockMode && state.customBlocks.length > 0
         ? branchesFromBundleBlocks(state.customBlocks)
